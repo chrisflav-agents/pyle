@@ -112,8 +112,17 @@ structure Config where
   floor, `mfa`. -/
   forwardAuthMinAcr : List (String × Acr) := []
   /-- How long the forward-authentication cookie a protected host is given
-  lives, in seconds; the session behind it is checked on every request. -/
+  lives, in seconds; the session behind it is checked on every request.  No
+  cookie, the first one included, lives past the session's absolute timeout
+  (`ForwardAuth.cookieExpiry`), and one with less than half of this left is
+  renewed on use (`ForwardAuth.renewal?`). -/
   forwardAuthCookieSeconds : Nat := 8 * 3600
+  /-- Whether a top-level navigation whose host cookie is due for renewal is
+  answered `302` back to itself with the fresh cookie (`ForwardAuth.check`).
+  nginx's `auth_request` turns a `302` from pyle into a `500`, so behind nginx
+  this is `false` and the fresh cookie always comes in the `200`'s
+  `Set-Cookie`. -/
+  forwardAuthRenewByRedirect : Bool := true
   /-- A secret the proxy must send in `X-Pyle-Forward-Auth` for `/forward-auth`
   to answer, compared in constant time.  Required as soon as
   `forwardAuthHosts` names a host: a proxy rule that keeps `/forward-auth`
@@ -147,7 +156,8 @@ def knownKeys : List String :=
    "allowPasswords", "attestationRoots", "aaguidAllowList",
    "accessTokenSeconds", "idTokenSeconds", "refreshTokenSeconds", "deviceCodeSeconds",
    "devicePollSeconds", "attestationSeconds", "kleisMinAcr", "forwardAuthHosts",
-   "forwardAuthCookieSeconds", "forwardAuthSecret", "adminGroup"]
+   "forwardAuthCookieSeconds", "forwardAuthRenewByRedirect", "forwardAuthSecret",
+   "adminGroup"]
 
 /-- A required string field. -/
 private def reqStr (j : Json) (k : String) : Except String String :=
@@ -293,6 +303,8 @@ def ofJson (j : Json) (base : System.FilePath := ".") : Except String Config := 
   let kleisMinAcr ← opt j "kleisMinAcr" Acr.mfa (fun v => (asStr v).bind Acr.ofIdentifier?)
     "a level (mfa, phr or phrh)"
   let forwardAuthCookieSeconds ← positive "forwardAuthCookieSeconds" (8 * 3600)
+  let forwardAuthRenewByRedirect ← opt j "forwardAuthRenewByRedirect" true asBool
+    "true or false"
   let hostEntries ← match j.getObjVal? "forwardAuthHosts" with
     | .error _ => pure []
     | .ok (.obj kvs) => kvs.toArray.toList.mapM fun (k, v) => do
@@ -328,7 +340,8 @@ def ofJson (j : Json) (base : System.FilePath := ".") : Except String Config := 
            allowPasswords, attestationRoots := attestationRoots.map resolve, aaguidAllowList,
            accessTokenSeconds, idTokenSeconds, refreshTokenSeconds, deviceCodeSeconds,
            devicePollSeconds, attestationSeconds, kleisMinAcr, forwardAuthHosts, forwardAuthMinAcr,
-           forwardAuthCookieSeconds, forwardAuthSecret, adminGroup }
+           forwardAuthCookieSeconds, forwardAuthRenewByRedirect, forwardAuthSecret,
+           adminGroup }
 
 /-- Read and check a configuration file. -/
 def load (path : System.FilePath) : IO Config := do

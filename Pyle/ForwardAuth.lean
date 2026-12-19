@@ -54,6 +54,34 @@ ends it everywhere.  It is set in three steps:
    by consuming the code and replying `302` back to the original path with the
    cookie set, which the proxy hands to the browser on the protected host.
 
+**Renewal.**  The cookie slides while it is used, as the pyle session does.
+Once less than half of `forwardAuthCookieSeconds` is left, a request that is
+allowed gets a fresh cookie for the same session and host, expiring
+`forwardAuthCookieSeconds` from now but never after the session's absolute
+timeout (`cookieExpiry`, `renewal?`); the session has just been found live, and
+marked used, by `touchSession`, so idle and absolute timeouts hold as before.
+Caddy and Traefik hand the browser a non-`2xx` answer but drop the headers of a
+`2xx` one (Caddy always; Traefik unless `addAuthCookiesToResponse` names the
+cookie), so where it can pyle renews on a `302`: a `GET` that is a top-level
+navigation (`Sec-Fetch-Mode: navigate`, which the proxy passes on with the rest
+of the request's headers) is answered `302` back to the request's own
+`X-Forwarded-Uri`, unchanged, with the fresh cookie, one invisible round trip
+on the host — if that URI is one a redirect cannot turn into another host
+(`safeRedirectPath`).  Any other request — a fetch, a subresource, a `POST`,
+which a redirect would break — and a navigation to a URI that is not safe to
+redirect to are answered `200` with the fresh cookie in `Set-Cookie`, for a
+proxy configured to pass it, and otherwise keep their cookie until the next
+navigation renews it.
+
+nginx's `auth_request` is different: it accepts only `2xx`, `401` and `403`
+from pyle and turns anything else, a `302` included, into a `500`.  Behind
+nginx `forwardAuthRenewByRedirect` is `false`, so every renewal is a `200` with
+`Set-Cookie`, which nginx passes on with `auth_request_set` and `add_header`.
+The `302`s of the sign-in above — to the grant, and from the callback with the
+first cookie — become `500`s under `auth_request` just the same, so a browser
+without a cookie cannot sign in to a host behind nginx through pyle; nginx can
+keep a cookie alive, but Caddy and Traefik are what the sign-in is made for.
+
 A request that is allowed is answered `200` with `Remote-User` and
 `Remote-Groups` (comma-separated), and nothing else about the user.  One that
 is signed in but not allowed is answered `403`; a non-`GET` request without a
@@ -89,10 +117,10 @@ def encodeCookie (key : ByteArray) (session : Store.SecretHash) (host : String)
   let payload := session.bytes ++ u64 expires ++ host.toUTF8
   Jose.b64urlEncode payload ++ "." ++ Jose.b64urlEncode (LeanBiscuit.Hmac.sha256 key payload)
 
-/-- The session hash a cookie value names, if its MAC is good, it was made for
-`host` and it has not expired at `now`. -/
-def decodeCookie (key : ByteArray) (value host : String) (now : Nat) :
-    Option Store.SecretHash := do
+/-- The session hash a cookie value names and its expiry, if its MAC is good,
+it was made for `host` and it has not expired at `now`. -/
+def decodeCookieExpiry (key : ByteArray) (value host : String) (now : Nat) :
+    Option (Store.SecretHash × Nat) := do
   let [p, m] := value.splitOn "." | none
   let payload ← Jose.b64urlDecode? p
   let mac ← Jose.b64urlDecode? m
@@ -101,7 +129,27 @@ def decodeCookie (key : ByteArray) (value host : String) (now : Nat) :
   let expires := LeanBiscuit.Bytes.toNatBE (payload.extract 32 40)
   guard (now < expires)
   guard (payload.extract 40 payload.size == host.toUTF8)
-  return .ofStored (payload.extract 0 32)
+  return (.ofStored (payload.extract 0 32), expires)
+
+/-- The session hash a cookie value names, if its MAC is good, it was made for
+`host` and it has not expired at `now`. -/
+def decodeCookie (key : ByteArray) (value host : String) (now : Nat) :
+    Option Store.SecretHash :=
+  (decodeCookieExpiry key value host now).map (·.1)
+
+/-- When a host's cookie made at `now` for a session that began at `created`
+expires: `forwardAuthCookieSeconds` from now, but never after the session's
+absolute timeout. -/
+def cookieExpiry (cookieSeconds absoluteSeconds created now : Nat) : Nat :=
+  min (now + cookieSeconds) (created + absoluteSeconds)
+
+/-- The new expiry of a host's cookie that expires at `expires`, if it is due
+for renewal at `now`: less than half of `forwardAuthCookieSeconds` is left,
+and a cookie made now would live longer — which a cookie already at the
+session's absolute timeout would not, so it is not renewed over and over. -/
+def renewal? (cookieSeconds absoluteSeconds created expires now : Nat) : Option Nat :=
+  let fresh := cookieExpiry cookieSeconds absoluteSeconds created now
+  if 2 * expires < cookieSeconds + 2 * now && expires < fresh then some fresh else none
 
 /-- A host without its port, lower-cased. -/
 def hostName (authority : String) : String :=
@@ -243,15 +291,18 @@ def setCookie (value : String) (maxAge : Nat) : String :=
   s!"{cookieName}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={maxAge}"
 
 /-- The live session a forward-auth request carries: pyle's own cookie, when
-the protected host is pyle's, or a protected host's cookie for `host`. -/
-def sessionOf (ctx : Ctx) (r : Req) (host : String) : IO (Option Session) := do
+the protected host is pyle's, or a protected host's cookie for `host`, with
+that cookie's expiry. -/
+def sessionOf (ctx : Ctx) (r : Req) (host : String) :
+    IO (Option (Session × Option Nat)) := do
   let now ← ctx.clock
-  if let some s ← Session.current ctx r then return some s
+  if let some s ← Session.current ctx r then return some (s, none)
   let some value := r.cookie cookieName | return none
-  let some hash := decodeCookie (macKey ctx.rootKey) value host now | return none
+  let some (hash, expires) := decodeCookieExpiry (macKey ctx.rootKey) value host now
+    | return none
   let row ← ctx.store.touchSession hash now ctx.config.sessionIdleSeconds
     ctx.config.sessionAbsoluteSeconds
-  return row.bind Session.ofRow
+  return (row.bind Session.ofRow).map (·, some expires)
 
 /-- The cookie that ties a sign-in begun on a protected host to the browser
 that began it. -/
@@ -295,13 +346,13 @@ def redeem (ctx : Ctx) (r : Req) (scheme authority host query : String) : IO Rep
     | return Reply.error .forbidden "forbidden" "this sign-in was not begun in this browser"
   unless Crypto.ctEqual (tokenHash state).bytes fc.state.bytes do
     return Reply.error .forbidden "forbidden" "this sign-in was not begun in this browser"
-  let live ← ctx.store.touchSession fc.session now ctx.config.sessionIdleSeconds
-    ctx.config.sessionAbsoluteSeconds
-  if live.isNone then restart
-  else
-  let maxAge := ctx.config.forwardAuthCookieSeconds
+  let some live ← ctx.store.touchSession fc.session now ctx.config.sessionIdleSeconds
+      ctx.config.sessionAbsoluteSeconds
+    | restart
+  let expires := cookieExpiry ctx.config.forwardAuthCookieSeconds
+    ctx.config.sessionAbsoluteSeconds live.created now
   return ((found fc.path).withHeader "Set-Cookie"
-      (setCookie (encodeCookie (macKey ctx.rootKey) fc.session host (now + maxAge)) maxAge))
+      (setCookie (encodeCookie (macKey ctx.rootKey) fc.session host expires) (expires - now)))
     |>.withHeader "Set-Cookie" (cookieFor stateCookieName "" 0)
 
 /-- Whether a request carries the shared secret, when one is configured. -/
@@ -329,7 +380,7 @@ def check : Handler := fun ctx r => do
     | return Reply.error .badRequest "invalid_request" "the path is not acceptable"
   if path == callbackPath then
     return ← redeem ctx r scheme authority host (query.drop 1).toString
-  let some s ← sessionOf ctx r host
+  let some (s, cookieExpires) ← sessionOf ctx r host
     | if method == "GET" || method == "HEAD" then
         return ← toGrant ctx scheme authority (path ++ query)
       return (Reply.error .unauthorized "login_required" "sign in first").withHeader
@@ -346,8 +397,20 @@ def check : Handler := fun ctx r => do
     { amr := s.amr, acr := some level, accountAcr := ← Policy.accountLevel ctx user.id }
   unless allows policy user.name user.groups host path method facts do
     return Reply.error .forbidden "forbidden" "the policy for this host does not allow you"
-  return { status := .ok, headers :=
+  let allowed : Reply := { status := .ok, headers :=
     [("Remote-User", user.name), ("Remote-Groups", ",".intercalate user.groups)] }
+  let now ← ctx.clock
+  let some expires := cookieExpires.bind fun e =>
+      renewal? ctx.config.forwardAuthCookieSeconds ctx.config.sessionAbsoluteSeconds
+        s.created e now
+    | return allowed
+  let renewed := setCookie (encodeCookie (macKey ctx.rootKey) s.idHash host expires)
+    (expires - now)
+  let navigation :=
+    method == "GET" && (r.header "sec-fetch-mode").map (·.toLower) == some "navigate"
+  if ctx.config.forwardAuthRenewByRedirect && navigation && safeRedirectPath uri then
+    return (found uri).withHeader "Set-Cookie" renewed
+  return allowed.withHeader "Set-Cookie" renewed
 
 /-- `GET /forward-auth/grant?rd=<url>&state=<hash>`: on pyle's own host, with
 the session — after sign-in, at the host's level, if need be — issue a

@@ -29,10 +29,11 @@ def withForwardAuth (ctx : Ctx) : Ctx :=
 
 /-- A forward-auth request from the proxy about `method host uri`. -/
 def askProxy (ctx : Ctx) (host uri : String) (method : String := "GET")
-    (cookies : List String := []) (peer : String := proxy) : IO Reply :=
+    (cookies : List String := []) (peer : String := proxy)
+    (headers : List (String × String) := []) : IO Reply :=
   Server.route ctx { Req.mk' .get "/forward-auth"
     ([("X-Forwarded-Host", host), ("X-Forwarded-Uri", uri), ("X-Forwarded-Method", method),
-      ("X-Forwarded-Proto", "https")] ++
+      ("X-Forwarded-Proto", "https")] ++ headers ++
       (if cookies.isEmpty then [] else [("Cookie", "; ".intercalate cookies)]))
     (clientAddress := peer) with peer }
 
@@ -230,11 +231,181 @@ def secretTests : IO Unit := withCtx fun ctx0 _ => do
       peer := proxy }
     checkEq s!"{path} is not /forward-auth" r.status.toCode 404
 
+/-- What a browser's top-level navigation says about itself. -/
+def navigate : List (String × String) := [("Sec-Fetch-Mode", "navigate")]
+
+/-- The `Max-Age` of the host's cookie a reply sets. -/
+def forwardMaxAge (r : Reply) : Option Nat :=
+  r.headers.findSome? fun (k, v) =>
+    if k.toLower == "set-cookie" && v.startsWith (ForwardAuth.cookieName ++ "=") then
+      (v.splitOn "; ").findSome? fun a => (a.dropPrefix? "Max-Age=").bind (·.toString.toNat?)
+    else none
+
+/-- The expiry inside a host's cookie, as `name=value`. -/
+def forwardExpiry (ctx : Ctx) (cookie host : String) (now : Nat) : Option Nat :=
+  (ForwardAuth.decodeCookieExpiry (ForwardAuth.macKey ctx.rootKey)
+    ((cookie.drop (ForwardAuth.cookieName.length + 1)).toString) host now).map (·.2)
+
+/-- The host's cookie slides while it is used, within the session's limits. -/
+def renewalTests : IO Unit := do
+  group "forward-auth: renewing the cookie"
+  let h := 8 * 3600
+  checkEq "a fresh cookie is not renewed" (ForwardAuth.renewal? h (30 * 86400) 0 (1000 + h) 1000)
+    none
+  checkEq "one with more than half left is not"
+    (ForwardAuth.renewal? h (30 * 86400) 0 (1000 + h / 2 + 1) 1000) none
+  checkEq "one with less than half left is, for the full lifetime"
+    (ForwardAuth.renewal? h (30 * 86400) 0 (1000 + h / 2 - 1) 1000) (some (1000 + h))
+  checkEq "but not past the session's absolute timeout"
+    (ForwardAuth.renewal? h (10 * 3600) 0 32000 30000) (some (10 * 3600))
+  checkEq "and not again once it reaches it"
+    (ForwardAuth.renewal? h (10 * 3600) 0 (10 * 3600) (8 * 3600)) none
+  withCtx fun ctx0 clock => do
+    let ctx := withForwardAuth ctx0
+    let alice ← ctx.store.addUser "alice" ["admin"] 1
+    let session ← signedIn ctx alice
+    let t0 ← clock.get
+    let some cookie ← forwardSignIn ctx session "app.example.org" "/"
+      | check "alice signs in to the app" false
+    let r ← askProxy ctx "app.example.org" "/reports?q=1" (cookies := [cookie]) (headers := navigate)
+    checkEq "a fresh cookie is let through" r.status.toCode 200
+    check "and not renewed" (forwardCookie r).isNone
+    clock.set (t0 + 5 * 3600)
+    let r ← askProxy ctx "app.example.org" "/reports?q=1" (cookies := [cookie]) (headers := navigate)
+    checkEq "past half its life, a navigation goes round once" r.status.toCode 302
+    checkEq "to where it was going" (location r) "/reports?q=1"
+    let some renewed := forwardCookie r | check "with a fresh cookie" false
+    checkEq "that lives the full lifetime again"
+      (forwardExpiry ctx renewed "app.example.org" (t0 + 5 * 3600)) (some (t0 + 13 * 3600))
+    checkEq "as the browser is told" (forwardMaxAge r) (some h)
+    let r ← askProxy ctx "app.example.org" "/reports?q=1" (cookies := [renewed])
+      (headers := navigate)
+    checkEq "the fresh cookie is let through" r.status.toCode 200
+    check "without going round again" (forwardCookie r).isNone
+    let r ← askProxy ctx "app.example.org" "/api/data" (cookies := [cookie])
+    checkEq "a request that is no navigation is let through" r.status.toCode 200
+    check "as alice" (hasHeader r "Remote-User" "alice")
+    check "with the fresh cookie for a proxy that passes it" (forwardCookie r).isSome
+    let r ← askProxy ctx "app.example.org" "/api" "POST" (cookies := [cookie])
+      (headers := navigate)
+    checkEq "a POST is never redirected" r.status.toCode 200
+    let r ← askProxy ctx "wiki.example.org" "/" (cookies := [cookie]) (headers := navigate)
+    check "a cookie is renewed for its own host only" ((location r).startsWith issuer)
+    -- A session that has ended renews nothing.
+    discard <| ctx.store.endSession (.of ((Session.decodeId session).getD .empty))
+    let r ← askProxy ctx "app.example.org" "/reports" (cookies := [renewed]) (headers := navigate)
+    check "a dead session goes to the grant" ((location r).startsWith issuer)
+    check "without a fresh cookie" (forwardCookie r).isNone
+  -- An idle session renews nothing, even with a cookie that outlives it.
+  withCtx fun ctx0 clock => do
+    let ctx := withForwardAuth ctx0
+    let ctx := { ctx with config := { ctx.config with forwardAuthCookieSeconds := 20 * 3600 } }
+    let alice ← ctx.store.addUser "alice" ["admin"] 1
+    let session ← signedIn ctx alice
+    let t0 ← clock.get
+    let some cookie ← forwardSignIn ctx session "app.example.org" "/"
+      | check "alice signs in to the app" false
+    clock.set (t0 + 11 * 3600)
+    let r ← askProxy ctx "app.example.org" "/" (cookies := [cookie]) (headers := navigate)
+    check "an idle session goes to the grant" ((location r).startsWith issuer)
+    check "without a fresh cookie" (forwardCookie r).isNone
+  -- The absolute timeout bounds every cookie.
+  withCtx fun ctx0 clock => do
+    let ctx := withForwardAuth ctx0
+    let ctx := { ctx with config := { ctx.config with sessionAbsoluteSeconds := 10 * 3600 } }
+    let alice ← ctx.store.addUser "alice" ["admin"] 1
+    let t0 ← clock.get
+    let session ← signedIn ctx alice
+    clock.set (t0 + 3 * 3600)
+    let c ← throughGrant ctx session "app.example.org" "/"
+    let some cookie := forwardCookie c | check "alice signs in to the app" false
+    checkEq "a cookie issued late in a session ends with it" (forwardMaxAge c) (some (7 * 3600))
+    clock.set (t0 + 7 * 3600)
+    let r ← askProxy ctx "app.example.org" "/" (cookies := [cookie]) (headers := navigate)
+    checkEq "a cookie already at the absolute timeout is not renewed" r.status.toCode 200
+    check "so it does not go round and round" (forwardCookie r).isNone
+    -- A cookie from before the cap was issued with the full lifetime.
+    let key := ForwardAuth.macKey ctx.rootKey
+    let hash := Store.SecretHash.of ((Session.decodeId session).getD .empty)
+    let old := s!"{ForwardAuth.cookieName}=" ++
+      ForwardAuth.encodeCookie key hash "app.example.org" (t0 + 8 * 3600)
+    let r ← askProxy ctx "app.example.org" "/" (cookies := [old]) (headers := navigate)
+    checkEq "one short of it is renewed" r.status.toCode 302
+    let some renewed := forwardCookie r | check "with a fresh cookie" false
+    checkEq "only up to the absolute timeout"
+      (forwardExpiry ctx renewed "app.example.org" (t0 + 7 * 3600)) (some (t0 + 10 * 3600))
+    checkEq "as the browser is told" (forwardMaxAge r) (some (3 * 3600))
+
+/-- Where a renewal goes round, what is refused renews nothing, and the
+switch for proxies that cannot pass a `302`. -/
+def renewalEdgeTests : IO Unit := withCtx fun ctx0 clock => do
+  group "forward-auth: where the cookie is renewed"
+  let ctx := withForwardAuth ctx0
+  let alice ← ctx.store.addUser "alice" ["admin"] 1
+  let session ← signedIn ctx alice
+  let t0 ← clock.get
+  let some cookie ← forwardSignIn ctx session "app.example.org" "/"
+    | check "alice signs in to the app" false
+  let some wikiCookie ← forwardSignIn ctx session "wiki.example.org" "/"
+    | check "alice signs in to the wiki" false
+  let weak ← weakFor ctx alice
+  let some weakCookie ← forwardSignIn ctx weak "app.example.org" "/"
+    | check "an mfa session signs in to the app" false
+  clock.set (t0 + 5 * 3600)
+  let ask (uri : String) (method := "GET") (c := ctx) :=
+    askProxy c "app.example.org" uri method (cookies := [cookie]) (headers := navigate)
+  let r ← ask "/a//b?x"
+  checkEq "a navigation goes round" r.status.toCode 302
+  checkEq "to the address exactly as it came, not the normalised path" (location r) "/a//b?x"
+  check "with a fresh cookie" (forwardCookie r).isSome
+  let r ← ask "//evil.example/x"
+  checkEq "an address naming another host is not redirected to" r.status.toCode 200
+  check "no Location" (r.header "location").isNone
+  check "the fresh cookie comes in the 200" (forwardCookie r).isSome
+  let r ← ask "/\\evil.example/x"
+  check "nor one with a backslash" (r.status.toCode != 302 && (r.header "location").isNone)
+  let r ← ask "/x?y=\\evil.example"
+  checkEq "not even in the query" r.status.toCode 200
+  check "which gets the fresh cookie in the 200" (forwardCookie r).isSome
+  let r ← ask "/reports" "HEAD"
+  checkEq "a HEAD is not redirected" r.status.toCode 200
+  check "and gets the fresh cookie in the 200" (forwardCookie r).isSome
+  let r ← askProxy ctx "wiki.example.org" "/admin" (cookies := [wikiCookie]) (headers := navigate)
+  checkEq "a request the policy refuses is 403" r.status.toCode 403
+  check "and renews nothing" (forwardCookie r).isNone
+  let raised := { ctx with config := { ctx.config with
+    forwardAuthMinAcr := [("app.example.org", .phr)] } }
+  let r ← askProxy raised "app.example.org" "/" (cookies := [weakCookie]) (headers := navigate)
+  check "a session below the host's level goes to the grant"
+    ((location r).startsWith s!"{issuer}/forward-auth/grant?")
+  check "without a fresh cookie" (forwardCookie r).isNone
+  let noRedirect := { ctx with config := { ctx.config with forwardAuthRenewByRedirect := false } }
+  let r ← ask "/reports?q=1" (c := noRedirect)
+  checkEq "with renewal by redirect off, a navigation is let through" r.status.toCode 200
+  check "as alice" (hasHeader r "Remote-User" "alice")
+  check "with the fresh cookie in the 200" (forwardCookie r).isSome
+  -- The switch is read from the configuration.
+  let base := "{\"issuer\":\"https://a.example\",\"rpId\":\"a.example\",\
+    \"origins\":[\"https://a.example\"]"
+  let parse (extra : String) := (Lean.Json.parse (base ++ extra ++ "}")).toOption.map
+    (Config.ofJson · "/etc/pyle")
+  match parse "", parse ",\"forwardAuthRenewByRedirect\":false" with
+  | some (.ok on), some (.ok off) =>
+    check "renewal by redirect is on by default" on.forwardAuthRenewByRedirect
+    check "and can be turned off" (!off.forwardAuthRenewByRedirect)
+  | _, _ => check "forwardAuthRenewByRedirect parses" false
+  check "forwardAuthRenewByRedirect must be a boolean"
+    (match parse ",\"forwardAuthRenewByRedirect\":\"no\"" with
+      | some (.error _) => true
+      | _ => false)
+
 /-- Forward authentication. -/
 def forwardAuthTests : IO Unit := do
   policyTests
   pathTests
   proxyTests
   secretTests
+  renewalTests
+  renewalEdgeTests
 
 end PyleTests

@@ -426,7 +426,7 @@ here for the same reason.
 ### 5.3 Forward authentication
 
 For services that have no sign-in of their own, pyle answers Caddy's
-`forward_auth`, Traefik's `forwardAuth` and nginx's `auth_request`:
+`forward_auth` and Traefik's `forwardAuth`:
 `200` with `Remote-User` and `Remote-Groups` headers when the session cookie is
 good and the user may reach that host, otherwise a redirect to sign in.  Which
 users may reach which host is a datalog rule, like everything else that
@@ -434,6 +434,25 @@ decides access, over the user, the request and how the session signed in
 (`acr`, `amr`, `account_acr`).  Each host has a minimum level, `mfa` unless
 configured, which a session must reach before the rule is asked; one below it
 is sent to sign in again at that level.
+
+The cookie a protected host is given lives `forwardAuthCookieSeconds` and
+slides while it is used: once less than half of that is left, an allowed
+request gets a fresh one, never expiring after the session's absolute timeout,
+and only after the session was found live and marked used, so the session's
+own timeouts still decide.  Caddy and Traefik pass a non-`2xx` answer to
+the browser but not the headers of a `2xx` one, so a top-level `GET`
+navigation (`Sec-Fetch-Mode: navigate`) is answered with a `302` back to
+its own request URI, unchanged and only if it cannot name another host, that
+sets the cookie; any other request gets the cookie in `200`'s `Set-Cookie`,
+which reaches the browser only through a proxy configured to pass it
+(Traefik's `addAuthCookiesToResponse`).
+
+nginx's `auth_request` accepts only `2xx`, `401` and `403` and turns any other
+answer, a `302` included, into a `500`.  Behind it `forwardAuthRenewByRedirect`
+is set to `false`, so every renewal is a `200` with `Set-Cookie`, which
+`auth_request_set` and `add_header` pass on.  The `302`s of the sign-in itself,
+to the grant and back from it, fail under `auth_request` the same way, so the
+sign-in to a protected host works with Caddy and Traefik, not nginx.
 
 ### 5.4 kleis
 
