@@ -435,6 +435,17 @@ decides access, over the user, the request and how the session signed in
 configured, which a session must reach before the rule is asked; one below it
 is sent to sign in again at that level.
 
+The cookie a protected host is given lives `forwardAuthCookieSeconds` and
+slides while it is used: once less than half of that is left, an allowed
+request gets a fresh one, never expiring after the session's absolute timeout,
+and only after the session was found live and marked used, so the session's
+own timeouts still decide.  Forward-auth proxies pass a non-`2xx` answer to
+the browser but not the headers of a `2xx` one, so a top-level `GET`
+navigation (`Sec-Fetch-Mode: navigate`) is answered with a `302` back to
+itself that sets the cookie; any other request gets the cookie in `200`'s
+`Set-Cookie`, which reaches the browser only through a proxy configured to
+pass it (Traefik's `addAuthCookiesToResponse`, nginx's `auth_request_set`).
+
 ### 5.4 kleis
 
 pyle signs a **third-party block** attesting `user("christian")`, the

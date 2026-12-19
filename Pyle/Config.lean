@@ -112,7 +112,9 @@ structure Config where
   floor, `mfa`. -/
   forwardAuthMinAcr : List (String × Acr) := []
   /-- How long the forward-authentication cookie a protected host is given
-  lives, in seconds; the session behind it is checked on every request. -/
+  lives, in seconds; the session behind it is checked on every request.  A
+  cookie with less than half of this left is renewed on use, never past the
+  session's absolute timeout (`ForwardAuth.renewal?`). -/
   forwardAuthCookieSeconds : Nat := 8 * 3600
   /-- A secret the proxy must send in `X-Pyle-Forward-Auth` for `/forward-auth`
   to answer, compared in constant time.  Required as soon as

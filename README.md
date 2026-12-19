@@ -593,13 +593,36 @@ out ends it.  It is MACed under a key derived from the root key, so `pyle
 root-key rotate` ends every one of them at once; the browser goes round the
 grant again, unnoticed while its pyle session lives.
 
+The cookie lives `forwardAuthCookieSeconds` and is renewed while it is used.
+Once less than half of that is left, an allowed request gets a fresh cookie
+for the same session and host, never expiring after the session's absolute
+timeout (`sessionAbsoluteSeconds`); a session that has ended or idled out
+renews nothing.  Proxies hand a `302` from pyle to the browser but drop the
+headers of a `200`, so pyle renews where it can on a `302`: a top-level `GET`
+navigation — `Sec-Fetch-Mode: navigate`, which every current browser sends and
+the proxy passes on with the rest of the request's headers — is answered with a
+`302` back to the same address that sets the fresh cookie, one round trip on
+the host that the user does not see.  A fetch, a subresource or a `POST` is
+never redirected for this: it is let through with the fresh cookie in the
+`200`'s `Set-Cookie`, which reaches the browser only if the proxy is told to
+pass it:
+
+- **Caddy** has no way to; the next page load renews the cookie.  A single-page
+  application that runs for longer than `forwardAuthCookieSeconds` without one
+  still has to be reloaded.
+- **Traefik 3**: `addAuthCookiesToResponse: ["__Host-pyle-forward"]` in the
+  `forwardAuth` middleware.
+- **nginx**: `auth_request_set $pyle_cookie $upstream_http_set_cookie;` and
+  `add_header Set-Cookie $pyle_cookie;` next to `auth_request`.
+
 ## Configuration for the protocols
 
 Optional, with their defaults: `accessTokenSeconds` (3600), `idTokenSeconds`
 (600), `refreshTokenSeconds` (thirty days), `deviceCodeSeconds` (600),
 `devicePollSeconds` (5), `attestationSeconds` (300), `kleisMinAcr` (`mfa`),
 `forwardAuthHosts` (none),
-`forwardAuthCookieSeconds` (eight hours) and `forwardAuthSecret` (none; at
+`forwardAuthCookieSeconds` (eight hours; renewed while in use, see
+[Forward authentication](#forward-authentication)) and `forwardAuthSecret` (none; at
 least 16 characters, and required when `forwardAuthHosts` is set).
 
 
@@ -911,5 +934,5 @@ stays, and a pyle session alone does not sign anyone in to them.
   is a guess at it that pyle never sees, and the password's length is the
   only barrier.  `POST /api/login` stays behind pyle.  A browser's SSE stream
   that reconnects after the forward-auth cookie has expired
-  (`forwardAuthCookieSeconds`, eight hours) gets a redirect instead of
-  events, and the page must be reloaded.
+  (`forwardAuthCookieSeconds`, eight hours, renewed by page loads) gets a
+  redirect instead of events, and the page must be reloaded.
