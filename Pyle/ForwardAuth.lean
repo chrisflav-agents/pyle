@@ -60,16 +60,27 @@ allowed gets a fresh cookie for the same session and host, expiring
 `forwardAuthCookieSeconds` from now but never after the session's absolute
 timeout (`cookieExpiry`, `renewal?`); the session has just been found live, and
 marked used, by `touchSession`, so idle and absolute timeouts hold as before.
-Forward-auth proxies hand the browser a non-`2xx` answer but drop the headers
-of a `2xx` one (Caddy always; Traefik unless `addAuthCookiesToResponse` names
-the cookie; nginx unless `auth_request_set` copies it), so where it can pyle
-renews on a `302`: a `GET` that is a top-level navigation
-(`Sec-Fetch-Mode: navigate`, which the proxy passes on with the rest of the
-request's headers) is answered `302` back to the same path with the fresh
-cookie, one invisible round trip on the host.  Any other request — a fetch, a
-subresource, a `POST`, which a redirect would break — is answered `200` with
-the fresh cookie in `Set-Cookie`, for a proxy configured to pass it, and
-otherwise keeps its cookie until the next navigation renews it.
+Caddy and Traefik hand the browser a non-`2xx` answer but drop the headers of a
+`2xx` one (Caddy always; Traefik unless `addAuthCookiesToResponse` names the
+cookie), so where it can pyle renews on a `302`: a `GET` that is a top-level
+navigation (`Sec-Fetch-Mode: navigate`, which the proxy passes on with the rest
+of the request's headers) is answered `302` back to the request's own
+`X-Forwarded-Uri`, unchanged, with the fresh cookie, one invisible round trip
+on the host — if that URI is one a redirect cannot turn into another host
+(`safeRedirectPath`).  Any other request — a fetch, a subresource, a `POST`,
+which a redirect would break — and a navigation to a URI that is not safe to
+redirect to are answered `200` with the fresh cookie in `Set-Cookie`, for a
+proxy configured to pass it, and otherwise keep their cookie until the next
+navigation renews it.
+
+nginx's `auth_request` is different: it accepts only `2xx`, `401` and `403`
+from pyle and turns anything else, a `302` included, into a `500`.  Behind
+nginx `forwardAuthRenewByRedirect` is `false`, so every renewal is a `200` with
+`Set-Cookie`, which nginx passes on with `auth_request_set` and `add_header`.
+The `302`s of the sign-in above — to the grant, and from the callback with the
+first cookie — become `500`s under `auth_request` just the same, so a browser
+without a cookie cannot sign in to a host behind nginx through pyle; nginx can
+keep a cookie alive, but Caddy and Traefik are what the sign-in is made for.
 
 A request that is allowed is answered `200` with `Remote-User` and
 `Remote-Groups` (comma-separated), and nothing else about the user.  One that
@@ -138,7 +149,7 @@ and a cookie made now would live longer — which a cookie already at the
 session's absolute timeout would not, so it is not renewed over and over. -/
 def renewal? (cookieSeconds absoluteSeconds created expires now : Nat) : Option Nat :=
   let fresh := cookieExpiry cookieSeconds absoluteSeconds created now
-  if 2 * (expires - now) < cookieSeconds && expires < fresh then some fresh else none
+  if 2 * expires < cookieSeconds + 2 * now && expires < fresh then some fresh else none
 
 /-- A host without its port, lower-cased. -/
 def hostName (authority : String) : String :=
@@ -395,8 +406,10 @@ def check : Handler := fun ctx r => do
     | return allowed
   let renewed := setCookie (encodeCookie (macKey ctx.rootKey) s.idHash host expires)
     (expires - now)
-  if method == "GET" && (r.header "sec-fetch-mode").map (·.toLower) == some "navigate" then
-    return (found (path ++ query)).withHeader "Set-Cookie" renewed
+  let navigation :=
+    method == "GET" && (r.header "sec-fetch-mode").map (·.toLower) == some "navigate"
+  if ctx.config.forwardAuthRenewByRedirect && navigation && safeRedirectPath uri then
+    return (found uri).withHeader "Set-Cookie" renewed
   return allowed.withHeader "Set-Cookie" renewed
 
 /-- `GET /forward-auth/grant?rd=<url>&state=<hash>`: on pyle's own host, with

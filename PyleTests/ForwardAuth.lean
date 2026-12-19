@@ -336,6 +336,69 @@ def renewalTests : IO Unit := do
       (forwardExpiry ctx renewed "app.example.org" (t0 + 7 * 3600)) (some (t0 + 10 * 3600))
     checkEq "as the browser is told" (forwardMaxAge r) (some (3 * 3600))
 
+/-- Where a renewal goes round, what is refused renews nothing, and the
+switch for proxies that cannot pass a `302`. -/
+def renewalEdgeTests : IO Unit := withCtx fun ctx0 clock => do
+  group "forward-auth: where the cookie is renewed"
+  let ctx := withForwardAuth ctx0
+  let alice ← ctx.store.addUser "alice" ["admin"] 1
+  let session ← signedIn ctx alice
+  let t0 ← clock.get
+  let some cookie ← forwardSignIn ctx session "app.example.org" "/"
+    | check "alice signs in to the app" false
+  let some wikiCookie ← forwardSignIn ctx session "wiki.example.org" "/"
+    | check "alice signs in to the wiki" false
+  let weak ← weakFor ctx alice
+  let some weakCookie ← forwardSignIn ctx weak "app.example.org" "/"
+    | check "an mfa session signs in to the app" false
+  clock.set (t0 + 5 * 3600)
+  let ask (uri : String) (method := "GET") (c := ctx) :=
+    askProxy c "app.example.org" uri method (cookies := [cookie]) (headers := navigate)
+  let r ← ask "/a//b?x"
+  checkEq "a navigation goes round" r.status.toCode 302
+  checkEq "to the address exactly as it came, not the normalised path" (location r) "/a//b?x"
+  check "with a fresh cookie" (forwardCookie r).isSome
+  let r ← ask "//evil.example/x"
+  checkEq "an address naming another host is not redirected to" r.status.toCode 200
+  check "no Location" (r.header "location").isNone
+  check "the fresh cookie comes in the 200" (forwardCookie r).isSome
+  let r ← ask "/\\evil.example/x"
+  check "nor one with a backslash" (r.status.toCode != 302 && (r.header "location").isNone)
+  let r ← ask "/x?y=\\evil.example"
+  checkEq "not even in the query" r.status.toCode 200
+  check "which gets the fresh cookie in the 200" (forwardCookie r).isSome
+  let r ← ask "/reports" "HEAD"
+  checkEq "a HEAD is not redirected" r.status.toCode 200
+  check "and gets the fresh cookie in the 200" (forwardCookie r).isSome
+  let r ← askProxy ctx "wiki.example.org" "/admin" (cookies := [wikiCookie]) (headers := navigate)
+  checkEq "a request the policy refuses is 403" r.status.toCode 403
+  check "and renews nothing" (forwardCookie r).isNone
+  let raised := { ctx with config := { ctx.config with
+    forwardAuthMinAcr := [("app.example.org", .phr)] } }
+  let r ← askProxy raised "app.example.org" "/" (cookies := [weakCookie]) (headers := navigate)
+  check "a session below the host's level goes to the grant"
+    ((location r).startsWith s!"{issuer}/forward-auth/grant?")
+  check "without a fresh cookie" (forwardCookie r).isNone
+  let noRedirect := { ctx with config := { ctx.config with forwardAuthRenewByRedirect := false } }
+  let r ← ask "/reports?q=1" (c := noRedirect)
+  checkEq "with renewal by redirect off, a navigation is let through" r.status.toCode 200
+  check "as alice" (hasHeader r "Remote-User" "alice")
+  check "with the fresh cookie in the 200" (forwardCookie r).isSome
+  -- The switch is read from the configuration.
+  let base := "{\"issuer\":\"https://a.example\",\"rpId\":\"a.example\",\
+    \"origins\":[\"https://a.example\"]"
+  let parse (extra : String) := (Lean.Json.parse (base ++ extra ++ "}")).toOption.map
+    (Config.ofJson · "/etc/pyle")
+  match parse "", parse ",\"forwardAuthRenewByRedirect\":false" with
+  | some (.ok on), some (.ok off) =>
+    check "renewal by redirect is on by default" on.forwardAuthRenewByRedirect
+    check "and can be turned off" (!off.forwardAuthRenewByRedirect)
+  | _, _ => check "forwardAuthRenewByRedirect parses" false
+  check "forwardAuthRenewByRedirect must be a boolean"
+    (match parse ",\"forwardAuthRenewByRedirect\":\"no\"" with
+      | some (.error _) => true
+      | _ => false)
+
 /-- Forward authentication. -/
 def forwardAuthTests : IO Unit := do
   policyTests
@@ -343,5 +406,6 @@ def forwardAuthTests : IO Unit := do
   proxyTests
   secretTests
   renewalTests
+  renewalEdgeTests
 
 end PyleTests
