@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import LeanBiscuit.Parser
 import Pyle.Session.Acr
+import Pyle.Oidc.Rules
 
 /-!
 # Configuration
@@ -34,6 +35,11 @@ checking in an attestation whose chain is verified.  Relative paths are
 relative to the directory the configuration file is in, so a deployment
 directory can be moved as a whole.
 
+`clients` declares OpenID Connect clients (`DeclaredClient`), either as an
+object from client ids to clients or as the name of a file holding that
+object; `exclusiveClients` removes, at start, every client it does not
+declare.  `Oidc.reconcileClients` makes the database match.
+
 An unknown key is an error rather than ignored.  A misspelt
 `sessionIdleSecond` silently falling back to eight hours is the kind of
 mistake nobody notices until it matters.
@@ -42,6 +48,47 @@ mistake nobody notices until it matters.
 namespace Pyle
 
 open Lean (Json)
+
+/-- Where a client declared in the configuration gets its secret from. -/
+inductive DeclaredSecret where
+  /-- Nowhere: the client is public, and uses PKCE only. -/
+  | none
+  /-- A file holding the secret itself (`secretFile`), read when pyle starts
+  and never logged; a change to it is a new secret. -/
+  | file (path : System.FilePath)
+  /-- The SHA-256 of the secret, as 64 lower-case hexadecimal digits
+  (`secretHash`): what the database stores, so that the configuration holds
+  no secret at all. -/
+  | hash (hex : String)
+  deriving Repr, Inhabited, BEq
+
+/-- An OpenID Connect client declared in the configuration's `clients`:
+created or changed to match whenever pyle starts, and changed by no other
+means (DESIGN.md §5.1). -/
+structure DeclaredClient where
+  /-- The `client_id` (`Oidc.validClientId`). -/
+  id : String
+  /-- The name shown on the consent and sign-in pages. -/
+  name : String
+  /-- The redirect URIs, compared byte for byte. -/
+  redirectUris : List String
+  /-- Where RP-initiated logout may send the browser afterwards. -/
+  postLogoutUris : List String := []
+  /-- The scopes it may ask for; `Oidc.defaultScopes` unless given. -/
+  scopes : List String := Oidc.defaultScopes
+  /-- Whether its ID tokens are signed with RS256 rather than ES256. -/
+  rs256 : Bool := false
+  /-- The lowest level a session must reach to sign in to it. -/
+  minAcr : Acr := .mfa
+  /-- The groups an account must be in, one of them at least; none admits
+  everyone. -/
+  requiredGroups : List String := []
+  /-- Its secret, or `none` for a public client. -/
+  secret : DeclaredSecret := .none
+  deriving Repr, Inhabited, BEq
+
+/-- Whether a declared client is public: it has no secret. -/
+def DeclaredClient.isPublic (c : DeclaredClient) : Bool := c.secret == .none
 
 /-- Everything pyle reads at startup. -/
 structure Config where
@@ -135,6 +182,14 @@ structure Config where
   a session at `phr` or better.  `admin` unless configured; a group name
   (`Config.validGroupName`). -/
   adminGroup : String := "admin"
+  -- Clients (DESIGN.md §5.1).
+  /-- The OpenID Connect clients declared here, by id.  Each is created or
+  changed to match when pyle starts, and is read-only everywhere else. -/
+  clients : List DeclaredClient := []
+  /-- Whether a client the configuration does not declare is removed when
+  pyle starts, with its codes and tokens.  Off by default: then clients
+  registered with `pyle client add` or on the administration pages stay. -/
+  exclusiveClients : Bool := false
   deriving Repr, Inhabited
 
 namespace Config
@@ -157,7 +212,12 @@ def knownKeys : List String :=
    "accessTokenSeconds", "idTokenSeconds", "refreshTokenSeconds", "deviceCodeSeconds",
    "devicePollSeconds", "attestationSeconds", "kleisMinAcr", "forwardAuthHosts",
    "forwardAuthCookieSeconds", "forwardAuthRenewByRedirect", "forwardAuthSecret",
-   "adminGroup"]
+   "adminGroup", "clients", "exclusiveClients"]
+
+/-- The keys a client in `clients` may have. -/
+def clientKeys : List String :=
+  ["name", "redirectUris", "postLogoutUris", "scopes", "public", "rs256", "minAcr",
+   "requireGroups", "secretFile", "secretHash"]
 
 /-- A required string field. -/
 private def reqStr (j : Json) (k : String) : Except String String :=
@@ -221,6 +281,72 @@ def forwardHost (host : String) : Json → Except String (String × Option Acr)
         | throw s!"the 'minAcr' of '{host}' is not a level (mfa, phr or phrh)"
       return (policy, some a)
   | _ => .error s!"the forward-auth host '{host}' must be a policy or an object with one"
+
+/-- The SHA-256 of a secret as `secretHash` gives it: 64 hexadecimal digits,
+in either case.  The normalised form is lower case. -/
+def normaliseSecretHash (s : String) : Option String :=
+  let cs := s.toList.map Char.toLower
+  if cs.length == 64 && cs.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')) then
+    some (String.ofList cs)
+  else none
+
+/-- A client's entry in `clients`, checked by the rules every client is
+registered by (`Oidc.validClientId`, `Oidc.clientProblem`,
+`validGroupName`): `name` and `redirectUris` are required; a public client
+(`"public": true`) has no secret, and any other has exactly one of
+`secretFile` and `secretHash`.  `resolve` makes `secretFile` a path. -/
+def declaredClient (resolve : String → System.FilePath) (id : String) :
+    Json → Except String DeclaredClient
+  | v@(.obj kvs) => do
+    let what := s!"the client '{id}'"
+    unless Oidc.validClientId id do
+      throw s!"'{id}' in 'clients' is not a client id (1 to 64 letters, digits, '-', '_' \
+        and '.')"
+    for (k, _) in kvs.toArray do
+      unless clientKeys.contains k do throw s!"'{k}' is not a key of a client ({what})"
+    let field {α : Type} (k : String) (dflt : α) (f : Json → Option α) (shape : String) :
+        Except String α :=
+      match v.getObjVal? k with
+      | .error _ => .ok dflt
+      | .ok x => match f x with
+        | some a => .ok a
+        | none => .error s!"'{k}' of {what} must be {shape}"
+    let name ← field "name" "" asStr "a string"
+    let name := name.trimAscii.toString
+    if name.isEmpty then throw s!"{what} needs a 'name'"
+    let some redirectUris := (v.getObjVal? "redirectUris").toOption.bind asStrs
+      | throw s!"{what} needs 'redirectUris', an array of strings"
+    let postLogoutUris ← field "postLogoutUris" [] asStrs "an array of strings"
+    let scopes ← field "scopes" Oidc.defaultScopes asStrs "an array of strings"
+    if let some why := Oidc.clientProblem redirectUris postLogoutUris scopes then
+      throw s!"{what}: {why}"
+    let isPublic ← field "public" false asBool "true or false"
+    let rs256 ← field "rs256" false asBool "true or false"
+    let minAcr ← field "minAcr" Acr.mfa (fun x => (asStr x).bind Acr.ofIdentifier?)
+      "a level (mfa, phr or phrh)"
+    let groups ← field "requireGroups" [] asStrs "an array of group names"
+    if let some g := groups.find? (!validGroupName ·) then
+      throw s!"'{g}' in the 'requireGroups' of {what} is not a group name (letters, digits, \
+        '-', '_' and '.', at most 64, starting with a letter or digit)"
+    let secretFile ← field "secretFile" none (fun x => (asStr x).map some) "a path"
+    let secretHash ← field "secretHash" none (fun x => (asStr x).map some) "a string"
+    let secret ← match isPublic, secretFile, secretHash with
+      | true, none, none => pure DeclaredSecret.none
+      | true, _, _ => throw s!"{what} is public, so it has no 'secretFile' or 'secretHash'"
+      | false, some _, some _ => throw s!"{what} has both 'secretFile' and 'secretHash'; \
+          give one"
+      | false, none, none => throw s!"{what} is confidential, so it needs 'secretFile' or \
+          'secretHash' (or \"public\": true)"
+      | false, some f, none =>
+        if f.isEmpty then throw s!"the 'secretFile' of {what} is empty"
+        pure (.file (resolve f))
+      | false, none, some h => match normaliseSecretHash h with
+        | some hex => pure (.hash hex)
+        | none => throw s!"the 'secretHash' of {what} is not a SHA-256 (64 hexadecimal digits; \
+            pyle client hash-secret computes it)"
+    return { id, name, redirectUris, postLogoutUris, scopes, rs256, minAcr,
+             requiredGroups := groups.eraseDups, secret }
+  | _ => .error s!"the client '{id}' in 'clients' must be an object"
 
 /-- Split an `https://host[:port][/path]` URL into scheme, authority and path,
 if it is one pyle accepts as an issuer or origin: `https` with a non-empty
@@ -334,6 +460,12 @@ def ofJson (j : Json) (base : System.FilePath := ".") : Except String Config := 
   let resolve (p : String) : System.FilePath :=
     let fp : System.FilePath := p
     if fp.isAbsolute then fp else base / fp
+  let clients ← match j.getObjVal? "clients" with
+    | .error _ => pure []
+    | .ok (.obj kvs) => kvs.toArray.toList.mapM fun (k, v) => declaredClient resolve k v
+    | .ok _ => throw "'clients' must be an object from client ids to clients, or the name of \
+        a file holding one"
+  let exclusiveClients ← opt j "exclusiveClients" false asBool "true or false"
   return { issuer, host, port := port.toUInt16, database := resolve database,
            rootKeyFile := resolve rootKeyFile, rpId, origins,
            sessionIdleSeconds := idle, sessionAbsoluteSeconds := absolute, trustedProxies,
@@ -341,7 +473,23 @@ def ofJson (j : Json) (base : System.FilePath := ".") : Except String Config := 
            accessTokenSeconds, idTokenSeconds, refreshTokenSeconds, deviceCodeSeconds,
            devicePollSeconds, attestationSeconds, kleisMinAcr, forwardAuthHosts, forwardAuthMinAcr,
            forwardAuthCookieSeconds, forwardAuthRenewByRedirect, forwardAuthSecret,
-           adminGroup }
+           adminGroup, clients, exclusiveClients }
+
+/-- A configuration whose `clients` names a file, with that file's object in
+its place; any other configuration as it is.  The file's name is relative to
+`base`, as every path in the configuration is; the paths inside the file
+are relative to `base` too, not to the file. -/
+def withClientsFile (j : Json) (base : System.FilePath) : IO Json := do
+  let .ok (.str name) := j.getObjVal? "clients" | return j
+  let fp : System.FilePath := name
+  let fp := if fp.isAbsolute then fp else base / fp
+  let text ← try IO.FS.readFile fp
+    catch e => throw (.userError s!"cannot read the clients file {fp}: {e}")
+  match Json.parse text with
+  | .ok clients@(.obj _) => return j.setObjVal! "clients" clients
+  | .ok _ => throw (.userError s!"{fp}: the clients file must hold an object from client ids \
+      to clients")
+  | .error e => throw (.userError s!"{fp} is not JSON: {e}")
 
 /-- Read and check a configuration file. -/
 def load (path : System.FilePath) : IO Config := do
@@ -352,6 +500,7 @@ def load (path : System.FilePath) : IO Config := do
     | .error e => throw (.userError s!"{path} is not JSON: {e}")
   let base := path.parent.getD "."
   let base : System.FilePath := if base.toString.isEmpty then "." else base
+  let j ← withClientsFile j base
   match ofJson j base with
   | .ok c => return c
   | .error e => throw (.userError s!"{path}: {e}")

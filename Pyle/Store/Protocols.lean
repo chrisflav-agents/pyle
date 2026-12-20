@@ -92,6 +92,12 @@ def Store.setClientRequiredGroups (s : Store) (id : String) (groups : List Strin
   s.run fun c => return (← exec c "UPDATE clients SET required_groups = ? WHERE id = ?"
     #[encodeList groups, id]) > 0
 
+/-- Whether a client is declared in the configuration (migration 11), and so
+changed only there.  `false` for a client that does not exist. -/
+def Store.clientDeclared (s : Store) (id : String) : IO Bool :=
+  s.run fun c => return (← queryOne c "SELECT declared FROM clients WHERE id = ?" #[id]
+    (colInt · 0)) == some 1
+
 /-! ## Keys by algorithm -/
 
 /-- Read a key row selected as `keyColumns` lists. -/
