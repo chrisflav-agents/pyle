@@ -1,6 +1,6 @@
 import Pyle.Admin
 import Pyle.SignIn.Invite
-import Pyle.Oidc.Client
+import Pyle.Oidc.Declared
 import Pyle.Keys.Lifecycle
 
 /-!
@@ -177,6 +177,11 @@ def noSuchAccount : Reply := Reply.error .notFound "not_found" "no such account"
 
 /-- `404`, for a client that does not exist. -/
 def noSuchClient : Reply := Reply.error .notFound "not_found" "no such client"
+
+/-- `409`, for a change to a client declared in the configuration, which the
+next start would undo (`Oidc.declaredMessage`). -/
+def declaredClient (id : String) : Reply :=
+  Reply.error .conflict "client_declared" (Oidc.declaredMessage id)
 
 /-- Record what an administrator did: the administrator as the entry's user,
 the request's address, and `detail`, which starts with what it was done
@@ -503,11 +508,13 @@ def clientSummary (kind alg : String) (minAcr : Acr)
 
 /-- `POST /admin/clients/add`: register a client, as `pyle client add` does
 — except that an id already registered is refused (`409`) rather than
-replaced, since replacing a client gives it a new secret.  A confidential
+replaced, since replacing a client gives it a new secret, and so is an id
+the configuration declares (`declaredClient`).  A confidential
 client's secret is in the answer once. -/
 def addClient : Handler := fun ctx r => withAdministrator ctx r .clientAdded fun _ admin j => do
   let some id := (strField j "id").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
     | return badRequest "'id' is missing"
+  if ← Oidc.isDeclared ctx.store ctx.config id then return declaredClient id
   orReply (optionalText j "name") fun name => orReply (stringsOf j "redirectUris") fun redirects =>
     orReply (stringsOf j "postLogoutUris") fun postLogout => orReply (stringsOf j "scopes")
     fun scopes => orReply (flag j "public") fun isPublic => orReply (flag j "rs256") fun rs256 =>
@@ -539,12 +546,14 @@ def addClient : Handler := fun ctx r => withAdministrator ctx r .clientAdded fun
 /-- `POST /admin/clients/update`: change a client's name, redirect URIs,
 post-logout addresses, scopes and minimum level (`Oidc.updateClient`), and the
 groups it requires (`Oidc.setRequiredGroups`); what the body leaves out stays,
-and the secret always does. -/
+and the secret always does.  A client declared in the configuration is
+refused (`declaredClient`). -/
 def updateClient : Handler := fun ctx r =>
     withAdministrator ctx r .clientChanged fun _ admin j => do
   let some id := (strField j "id").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
     | return badRequest "'id' is missing"
   let some c ← ctx.store.findClient id | return noSuchClient
+  if ← Oidc.isDeclared ctx.store ctx.config id then return declaredClient id
   let settings := (← ctx.store.clientSettings id).getD {}
   orReply (optionalText j "name") fun name => orReply (stringsOf j "redirectUris") fun redirects =>
     orReply (stringsOf j "postLogoutUris") fun postLogout => orReply (stringsOf j "scopes")
@@ -591,7 +600,8 @@ def updateClient : Handler := fun ctx r =>
 
 /-- `POST /admin/clients/remove`: remove a client and its codes and tokens,
 as `pyle client remove` does.  `confirm` must be the client's id, as
-typed. -/
+typed.  A client declared in the configuration is refused
+(`declaredClient`). -/
 def removeClient : Handler := fun ctx r =>
     withAdministrator ctx r .clientRemoved fun _ admin j => do
   let some id := (strField j "id").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
@@ -599,6 +609,7 @@ def removeClient : Handler := fun ctx r =>
   if (strField j "confirm").map (·.trimAscii.toString) != some id then
     return Reply.error .badRequest "confirmation_required"
       "type the client's id to confirm that it is to be removed"
+  if ← Oidc.isDeclared ctx.store ctx.config id then return declaredClient id
   unless ← ctx.store.removeClient id do return noSuchClient
   audit ctx r admin .clientRemoved .success s!"client {id}: removed, with its codes and tokens"
   return .noContent
