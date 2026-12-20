@@ -76,6 +76,21 @@ def checkClient (redirectUris postLogout scopes : List String) : IO Unit := do
         {", ".intercalate scopesSupported})")
   unless scopes.contains "openid" do throw (.userError "a client's scopes include openid")
 
+/-- Whether a client admits an account in `groups`: always, when it requires
+no group, and otherwise when the account is in at least one of those it
+requires. -/
+def admits (settings : ClientSettings) (groups : List String) : Bool :=
+  settings.requiredGroups.isEmpty || settings.requiredGroups.any groups.contains
+
+/-- Check the groups a client is to require: each a group name
+(`Config.validGroupName`).  The list without repetitions, in the order
+given.  Throws the reason. -/
+def checkRequiredGroups (groups : List String) : IO (List String) := do
+  if let some g := groups.find? (!Config.validGroupName ·) then
+    throw (.userError s!"'{g}' is not a group name (letters, digits, '-', '_' and '.', at most \
+      64, starting with a letter or digit)")
+  return groups.eraseDups
+
 /-- The client and settings a registration stores, checked
 (`validClientId`, `checkClient`, the ID-token algorithm), with its new
 secret: none for a public client, and otherwise to be shown once, as only
@@ -88,6 +103,7 @@ def newClient (id name : String) (redirectUris scopes : List String) (isPublic :
   checkClient redirectUris settings.postLogoutRedirectUris scopes
   unless settings.idTokenAlg == "ES256" || settings.idTokenAlg == "RS256" do
     throw (.userError "ID tokens are signed with ES256 or RS256")
+  discard <| checkRequiredGroups settings.requiredGroups
   let secret ← if isPublic then pure none else some <$> randomToken
   return ({ id, name, secretHash := secret.map tokenHash, redirectUris, scopes, created := now },
     secret)
@@ -99,6 +115,7 @@ once, as it is stored only as a hash — and `none` for a public one. -/
 def registerClient (store : Store) (id name : String) (redirectUris scopes : List String)
     (isPublic : Bool) (settings : ClientSettings) (now : Nat) : IO (Option String) := do
   let (client, secret) ← newClient id name redirectUris scopes isPublic settings now
+  let settings := { settings with requiredGroups := settings.requiredGroups.eraseDups }
   store.putClient client
   discard <| store.setClientSettings id settings
   return secret
@@ -111,6 +128,7 @@ client.  `none` if the id is taken; otherwise the secret, as for
 def addClient (store : Store) (id name : String) (redirectUris scopes : List String)
     (isPublic : Bool) (settings : ClientSettings) (now : Nat) : IO (Option (Option String)) := do
   let (client, secret) ← newClient id name redirectUris scopes isPublic settings now
+  let settings := { settings with requiredGroups := settings.requiredGroups.eraseDups }
   if ← store.addClient client settings then return some secret
   return none
 
@@ -124,6 +142,13 @@ def updateClient (store : Store) (id name : String)
     (redirectUris scopes postLogout : List String) (minAcr : Acr) : IO Bool := do
   checkClient redirectUris postLogout scopes
   store.updateClient id name redirectUris scopes postLogout minAcr
+
+/-- Set the groups a client requires (`ClientSettings.requiredGroups`), the
+empty list for none, checked (`checkRequiredGroups`).  Nothing else about the
+client changes: not its secret, not its other settings.  Whether the client
+exists. -/
+def setRequiredGroups (store : Store) (id : String) (groups : List String) : IO Bool := do
+  store.setClientRequiredGroups id (← checkRequiredGroups groups)
 
 /-- How a request authenticated its client. -/
 inductive ClientAuth where

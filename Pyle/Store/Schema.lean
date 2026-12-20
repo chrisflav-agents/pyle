@@ -410,10 +410,22 @@ def migration9 : Migration where
     "ALTER TABLE challenges ADD COLUMN user_handle BLOB"
   ]
 
+/-- The groups a client admits (DESIGN.md §5.1, `pyle client add
+--require-group`): a JSON list of group names, of which an account must be in
+one to sign in to the client and to keep using the tokens it holds there.  The
+empty list admits every account, and is what every client registered before
+this migration gets, so that none of them changes. -/
+def migration10 : Migration where
+  version := 10
+  description := "groups a client requires"
+  statements := [
+    "ALTER TABLE clients ADD COLUMN required_groups TEXT NOT NULL DEFAULT '[]'"
+  ]
+
 /-- Every migration, in order.  Append only. -/
 def migrations : List Migration :=
   [migration1, migration2, migration3, migration4, migration5, migration6, migration7,
-   migration8, migration9]
+   migration8, migration9, migration10]
 
 /-- The version a fully migrated database is at. -/
 def schemaVersion : Nat := (migrations.map (·.version)).foldl max 0

@@ -31,21 +31,28 @@ structure ClientSettings where
   (`--min-acr`, migration 5): `mfa` unless the client was registered with
   another.  A request may ask for more, never for less. -/
   minAcr : Acr := .mfa
+  /-- The groups an account must be in, one of them at least, to sign in to the
+  client or keep using its tokens (`--require-group`, migration 10).  None,
+  the default, admits every account. -/
+  requiredGroups : List String := []
   deriving Inhabited, BEq, Repr
 
 /-- A client's settings, if the client exists. -/
 def Store.clientSettings (s : Store) (id : String) : IO (Option ClientSettings) :=
   s.run fun c => queryOne c
-    "SELECT id_token_alg, post_logout_redirect_uris, min_acr FROM clients WHERE id = ?" #[id]
+    "SELECT id_token_alg, post_logout_redirect_uris, min_acr, required_groups FROM clients \
+      WHERE id = ?" #[id]
     fun st => return { idTokenAlg := ← colText st 0, postLogoutRedirectUris := ← colList st 1,
-                       minAcr := (Acr.ofIdentifier? (← colText st 2)).getD .mfa }
+                       minAcr := (Acr.ofIdentifier? (← colText st 2)).getD .mfa,
+                       requiredGroups := ← colList st 3 }
 
 /-- Replace a client's settings.  Whether the client exists. -/
 def Store.setClientSettings (s : Store) (id : String) (cs : ClientSettings) : IO Bool :=
   s.run fun c => return (← exec c
-    "UPDATE clients SET id_token_alg = ?, post_logout_redirect_uris = ?, min_acr = ? \
-      WHERE id = ?"
-    #[cs.idTokenAlg, encodeList cs.postLogoutRedirectUris, cs.minAcr.identifier, id]) > 0
+    "UPDATE clients SET id_token_alg = ?, post_logout_redirect_uris = ?, min_acr = ?, \
+      required_groups = ? WHERE id = ?"
+    #[cs.idTokenAlg, encodeList cs.postLogoutRedirectUris, cs.minAcr.identifier,
+      encodeList cs.requiredGroups, id]) > 0
 
 /-- Register a new client with its settings, in one transaction, unless its
 id is taken: then nothing is written.  Unlike `Store.putClient` it never
@@ -57,10 +64,11 @@ def Store.addClient (s : Store) (cl : Client) (cs : ClientSettings) : IO Bool :=
       return false
     discard <| exec c
       "INSERT INTO clients (id, name, secret_hash, redirect_uris, scopes, created, id_token_alg, \
-        post_logout_redirect_uris, min_acr) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        post_logout_redirect_uris, min_acr, required_groups) \
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
       #[cl.id, cl.name, Value.opt cl.secretHash, encodeList cl.redirectUris,
         encodeList cl.scopes, cl.created, cs.idTokenAlg, encodeList cs.postLogoutRedirectUris,
-        cs.minAcr.identifier]
+        cs.minAcr.identifier, encodeList cs.requiredGroups]
     return true
 
 /-- Change what can change about a client without registering it again — its
@@ -75,6 +83,14 @@ def Store.updateClient (s : Store) (id name : String)
       min_acr = ? WHERE id = ?"
     #[name, encodeList redirectUris, encodeList scopes, encodeList postLogout, minAcr.identifier,
       id]) > 0
+
+/-- Replace the groups a client requires (`ClientSettings.requiredGroups`),
+leaving everything else about it — its secret first of all — as it is.  The
+groups are stored as given: `Oidc.setRequiredGroups` checks them.  Whether
+the client exists. -/
+def Store.setClientRequiredGroups (s : Store) (id : String) (groups : List String) : IO Bool :=
+  s.run fun c => return (← exec c "UPDATE clients SET required_groups = ? WHERE id = ?"
+    #[encodeList groups, id]) > 0
 
 /-! ## Keys by algorithm -/
 

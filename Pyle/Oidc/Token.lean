@@ -24,6 +24,11 @@ authenticated (`Oidc.authenticateClient`):
 * `urn:ietf:params:oauth:grant-type:device_code` — the device grant's poll
   (`Device.poll`).
 
+Each of them issues tokens only for an account the client admits now
+(`clientAdmits`): one in a group the client requires, if it requires any.  A
+refresh token of an account that has left those groups is refused with
+`invalid_grant`, and its family revoked.
+
 The route is exempt from the `Origin` check: relying parties call it from
 their servers, and it never sees a cookie.  Every reply carries
 `Cache-Control: no-store` (RFC 6749 §5.1).
@@ -107,6 +112,8 @@ def codeGrant (ctx : Ctx) (r : Req) (client : Store.Client) (form : List (String
   | .issue a =>
     let some user ← liveUser ctx a.user | return oauthError "invalid_grant" "the account is gone"
     if let some need ← belowMinimum ctx client a.amr then return tooWeakGrant need
+    unless ← clientAdmits ctx r client.id user "code exchange" do
+      return oauthError "invalid_grant" notAdmittedDescription
     let refresh ← startRefresh ctx (familyOfCode h) client user a.scope a.amr a.authTime session
       a.acr
     tokenResponse ctx r client user a.scope a.amr a.authTime a.nonce (some refresh)
@@ -135,6 +142,10 @@ def refreshGrant (ctx : Ctx) (r : Req) (client : Store.Client)
       Audit.log ctx r .tokenIssued .refused (userName := some user.name)
         (detail := s!"refresh for {client.id} below {need.identifier}; family revoked")
       return tooWeakGrant need
+    unless ← clientAdmits ctx r client.id user "refresh" do
+      -- The account has left the client's groups: its family ends here.
+      discard <| ctx.store.revokeRefreshFamily g.family now
+      return oauthError "invalid_grant" notAdmittedDescription
     let granted := words g.scope
     let scope ← match lookupOnce form "scope" with
       | none => pure g.scope

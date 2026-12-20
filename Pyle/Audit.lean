@@ -83,7 +83,8 @@ inductive Event where
   | rootKeyRotated
   /-- A client registered from the administration pages. -/
   | clientAdded
-  /-- A client's name, addresses, scopes or minimum level changed. -/
+  /-- A client's name, addresses, scopes, minimum level or required groups
+  changed. -/
   | clientChanged
   /-- A client removed, with its codes and tokens. -/
   | clientRemoved
@@ -95,6 +96,9 @@ inductive Event where
   | keysRotated
   /-- The audit log's hash chain checked from the administration pages. -/
   | auditVerified
+  /-- An account refused by a client because it is in none of the groups the
+  client requires. -/
+  | clientAccessDenied
   deriving BEq, Repr, Inhabited
 
 /-- The name stored for an event. -/
@@ -123,6 +127,7 @@ def Event.toString : Event → String
   | .invitationRevoked => "invitation-revoked"
   | .keysRotated => "keys-rotated"
   | .auditVerified => "audit-verified"
+  | .clientAccessDenied => "client-access-denied"
 
 instance : ToString Event := ⟨Event.toString⟩
 

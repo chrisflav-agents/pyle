@@ -206,7 +206,7 @@ lists; pending invitations are named by the hash of their token.
 | `GET /admin` | the accounts: name, display name, email address, groups, disabled, authenticators, the level the account can sign in at, created, last active |
 | `GET /admin/users/<name>` | one account: email address and display name, groups, disable or enable, end its sessions (each, or all with its tokens), its ways in, remove (typing its name to confirm) |
 | `GET /admin/invitations` | make an invitation (name, email address, display name, groups, lifetime) and see its link once; the pending ones, without their tokens, each can be withdrawn |
-| `GET /admin/clients`, `GET /admin/clients/<id>` | the OpenID Connect clients (id, name, kind, ID-token algorithm, minimum level, scopes, redirect and post-logout URIs); register one as `client add` does, its secret shown once; change its name, addresses, scopes and minimum level; remove it (typing its id) |
+| `GET /admin/clients`, `GET /admin/clients/<id>` | the OpenID Connect clients (id, name, kind, ID-token algorithm, minimum level, whom it admits, scopes, redirect and post-logout URIs); register one as `client add` does, its secret shown once; change its name, addresses, scopes, minimum level and required groups, keeping its secret; remove it (typing its id) |
 | `GET /admin/audit?page=<n>` | the audit log, newest first, fifty entries a page (a page past the last is the last), and the last check of its chain, with a button for another: viewing does not read the whole log |
 | `GET /admin/keys` | the signing keys and their states; rotate one use or all three |
 | `GET /admin/assets/admin.js` | the pages' script, for administrators only |
@@ -221,8 +221,8 @@ lists; pending invitations are named by the hash of their token.
 | `/admin/users/remove` | `{"name", "confirm"}`, `confirm` the name again | `200` as above; `400 confirmation_required`; `409 last_administrator` |
 | `/admin/invitations/create` | `{"name", "email"?, "displayName"?, "groups"?, "ttl"?}` (`7d` by default, at most `90d`, as for `pyle invite`) | `201 {"url", "name", "expires"}`; `409 name_taken` |
 | `/admin/invitations/revoke` | `{"handle"}` | `204` |
-| `/admin/clients/add` | `{"id", "name"?, "redirectUris", "postLogoutUris"?, "scopes"?, "public"?, "rs256"?, "minAcr"?}` | `201 {"id", "secret"?}`; `409 client_exists`: an id is checked and inserted in one transaction, and never replaced, as `pyle client add` replaces it |
-| `/admin/clients/update` | `{"id", "name"?, "redirectUris"?, "postLogoutUris"?, "scopes"?, "minAcr"?}`, what is left out staying; scopes given must include `openid` (an empty list is refused, not read as the defaults) | `204` |
+| `/admin/clients/add` | `{"id", "name"?, "redirectUris", "postLogoutUris"?, "scopes"?, "public"?, "rs256"?, "minAcr"?, "requiredGroups"?}` | `201 {"id", "secret"?}`; `409 client_exists`: an id is checked and inserted in one transaction, and never replaced, as `pyle client add` replaces it |
+| `/admin/clients/update` | `{"id", "name"?, "redirectUris"?, "postLogoutUris"?, "scopes"?, "minAcr"?, "requiredGroups"?}`, what is left out staying, the secret always; scopes given must include `openid` (an empty list is refused, not read as the defaults); `requiredGroups: []` admits every account | `204` |
 | `/admin/clients/remove` | `{"id", "confirm"}`, `confirm` the id again | `204` |
 | `/admin/keys/rotate` | `{"use"?}`: `es256`, `rs256` or `biscuit`, all three without | `{"rotated": [{"use", "promoted", "announced"}]}` |
 | `/admin/audit/verify` | `{}` | `{"ok", "entries"}` or `{"ok": false, "error"}`, and an `audit-verified` entry the audit page shows |
@@ -364,8 +364,10 @@ changes nothing else about them: the same key pairs, `kid`s and states.
 ```sh
 pyle client add taxis --redirect https://taxis.example.org/callback \
   --name Taxis --post-logout https://taxis.example.org/ [--scope openid --scope groups] [--rs256] \
-  [--min-acr mfa|phr|phrh]
+  [--min-acr mfa|phr|phrh] [--require-group <group>]...
 pyle client add taxis-cli --public --redirect http://127.0.0.1/callback
+pyle client update zulip --require-group zulip [--require-group <group>]...
+pyle client update zulip --no-require-group
 pyle client list
 pyle client remove taxis
 ```
@@ -389,6 +391,32 @@ is false, needs both the scope and an address on every account that signs in
 to it.  `--min-acr` is the lowest level a session must
 reach to sign in to the client (a short name or an identifier); it defaults
 to `mfa`, and `client list` shows it.
+
+**Restricting a client to groups.**  `--require-group <group>`, repeatable,
+admits only accounts that are members of at least one of the groups named;
+without it, as for every client registered before the option existed, every
+account is admitted.  `client update <id> --require-group <group>…` replaces a
+client's groups and `--no-require-group` clears them, leaving its secret and
+everything else as they are; `client list` shows them as `requires: a,b`
+(`-` for none).  Membership is read afresh at every step: an account in none of
+the groups is sent back from `/authorize` to the client with
+`error=access_denied` (and its `state`) before any code is issued, a code it
+was issued before it left is refused at `/token`, its refresh tokens are
+refused there (`invalid_grant`) and their family revoked, and the device
+grant's page refuses it and its poll answers `access_denied`.  Each refusal is
+audited as `client-access-denied` with the account, the client and the groups;
+the client is told only that the account may not use it.  This is how a
+service that would create an account for every pyle login — Zulip with
+`auto_signup` — is limited to a group of people:
+
+```sh
+pyle client add zulip --name Zulip --redirect https://chat.example.org/complete/oidc/ \
+  --scope openid --scope profile --scope email --require-group zulip
+pyle user add alice --group zulip
+```
+
+Access tokens already issued stay valid until they expire (`accessTokenSeconds`,
+an hour by default).
 
 > **Warning.**  Services such as Zulip key accounts by the `email` claim, so
 > moving an address from one pyle account to another hands the second the

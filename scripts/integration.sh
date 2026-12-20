@@ -204,6 +204,34 @@ OUT="$("$PYLE" client add odd --redirect "$REDIRECT" --scope openid --scope emai
 [ $? -ne 0 ] && grep -q "'emails' is not a scope pyle knows" <<< "$OUT" &&
   ! grep -q "^odd	" <<< "$("$PYLE" client list 2>&1)"
 check $? "pyle client add with an unknown scope is refused" "$OUT"
+grep -q "^app	confidential	ES256	min-acr: mfa	requires: -	" <<< "$("$PYLE" client list 2>&1)"
+check $? "pyle client list: a client without groups admits everyone"
+OUT="$("$PYLE" client add chat --redirect "$REDIRECT" --require-group zulip --require-group chat 2>&1)"
+check $? "pyle client add --require-group" "$OUT"
+grep -q "^chat	.*	requires: zulip,chat	" <<< "$("$PYLE" client list 2>&1)"
+check $? "pyle client list shows the groups"
+chat_hash() { python3 -I -c 'import sqlite3,sys;print(sqlite3.connect(sys.argv[1]).execute("SELECT hex(secret_hash) FROM clients WHERE id = ?", ("chat",)).fetchone()[0])' "$WORK/data/pyle.db"; }
+HASH_BEFORE="$(chat_hash)"
+OUT="$("$PYLE" client update chat --no-require-group 2>&1)"
+[ $? -eq 0 ] && grep -q "admits every account" <<< "$OUT" &&
+  grep -q "^chat	.*	requires: -	" <<< "$("$PYLE" client list 2>&1)"
+check $? "pyle client update --no-require-group" "$OUT"
+OUT="$("$PYLE" client update chat --require-group zulip 2>&1)"
+[ $? -eq 0 ] && grep -q "^chat	.*	requires: zulip	" <<< "$("$PYLE" client list 2>&1)"
+check $? "pyle client update --require-group" "$OUT"
+[ -n "$HASH_BEFORE" ] && [ "$HASH_BEFORE" = "$(chat_hash)" ]
+check $? "and the client keeps its secret"
+grep -aqF "client chat: required groups: zulip,chat -> -" "$WORK"/data/pyle.db*
+check $? "the audit log records the change"
+for ARGS in "client update chat" "client update chat --require-group a --no-require-group" \
+    "client list --require-group a" "user add bob --require-group a" \
+    "client add x --redirect $REDIRECT --no-require-group" "client update chat --require-group a,b"; do
+  OUT="$("$PYLE" $ARGS 2>&1)"
+  [ $? -eq 2 ]; check $? "pyle $ARGS is refused" "$OUT"
+done
+OUT="$("$PYLE" client update nope --require-group a 2>&1)"
+[ $? -eq 1 ] && grep -q "there is no client nope" <<< "$OUT"
+check $? "pyle client update of an unknown client is refused" "$OUT"
 "$PYLE" user set alice --email alice@new.example.org > /dev/null 2>&1
 grep -aqF "email: none -> Alice@Example.org" "$WORK"/data/pyle.db* &&
   grep -aqF "email: Alice@Example.org -> alice@new.example.org" "$WORK"/data/pyle.db* &&

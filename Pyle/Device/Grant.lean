@@ -23,6 +23,10 @@ code while the user approves it in a browser.
   tokens issued record the approving session's `amr`, and so its level, and
   the poll checks that level against the client's minimum once more; an `amr`
   that reads as no level is refused.
+* **Groups.**  A client that requires groups (`--require-group`) is not
+  offered to an account in none of them: the page says the account may not
+  use it, an approval from that account is recorded as a denial, and the
+  poll checks the groups once more, answering `access_denied`.
 * **Polling** answers `authorization_pending` until a decision, `slow_down` to
   a client polling faster than the interval, `access_denied` once denied,
   `expired_token` once expired; an approved code yields tokens once, with a
@@ -136,6 +140,8 @@ def poll (ctx : Ctx) (r : Req) (client : Store.Client) (form : List (String × S
     let need ← approvalLevel ctx client.id
     unless (Acr.ofAmr amr).any (·.satisfies need) do
       return oauthError "invalid_grant" s!"the approval was not at {need.identifier} or better"
+    unless ← clientAdmits ctx r client.id user "device poll" do
+      return oauthError "access_denied" notAdmittedDescription
     let family ← Crypto.randomBytes 32
     let refresh ← startRefresh ctx family client user scope amr authTime none
     tokenResponse ctx r client user scope amr authTime none (some refresh) "device_code"
@@ -174,6 +180,11 @@ def lookup (ctx : Ctx) (r : Req) (s : Session) (typed : String) :
       return .ok (code, d)
     | none => return .error "That code is unknown or has expired."
 
+/-- The page for an account a client does not admit (`Oidc.clientAdmits`). -/
+def notAdmittedPage (clientName : String) : Reply :=
+  page "Not allowed" (s!"<p>Your account may not use <strong>{htmlEscape clientName}</strong>. " ++
+    "Ask an administrator if you think it should.</p>") .forbidden
+
 /-- `GET /device`: the form for the user code, or, given one, what it asks for
 and the buttons to approve or deny it. -/
 def pageGet : Handler := fun ctx r => do
@@ -190,6 +201,9 @@ def pageGet : Handler := fun ctx r => do
     unless s.level.satisfies need do
       return signinRedirect (Req.pathAndQuery r) (acr := some need)
     let clientName := ((← ctx.store.findClient d.clientId).map (·.name)).getD d.clientId
+    let some user ← ctx.store.findUser s.user | return needSignin r
+    unless ← clientAdmits ctx r d.clientId user "device approval" do
+      return notAdmittedPage clientName
     return page "Connect a device" <|
       s!"<p><strong>{htmlEscape clientName}</strong> asks to act for you with the scope " ++
       s!"<code>{htmlEscape d.scope}</code>.  Approve only if you started this on a device " ++
@@ -218,6 +232,12 @@ def pagePost : Handler := fun ctx r => do
     if approve && !s.level.satisfies need then
       return signinRedirect s!"/device?{queryString [("user_code", code)]}" (acr := some need)
     let now ← ctx.clock
+    let some user ← ctx.store.findUser s.user | return signinRedirect "/device" (acr := some .phr)
+    -- An account the client does not admit cannot approve: its approval is
+    -- recorded as a denial, so that the device stops polling.
+    let admitted ← if approve then clientAdmits ctx r d.clientId user "device approval"
+      else pure true
+    let approve := approve && admitted
     let decision : Store.DeviceStatus :=
       if approve then .approved s.user s.amr s.authTime else .denied
     let applied ← ctx.store.decideDeviceCode code decision now
@@ -226,6 +246,9 @@ def pagePost : Handler := fun ctx r => do
       (detail := if applied then "" else "the code was no longer pending")
     if !applied then
       return page "Connect a device" "<p>That code is no longer waiting.</p>" .badRequest
+    if !admitted then
+      let clientName := ((← ctx.store.findClient d.clientId).map (·.name)).getD d.clientId
+      return notAdmittedPage clientName
     if approve then
       return page "Device connected" "<p>You can return to your device now.</p>"
     return page "Device refused" "<p>The device was refused.  You can close this page.</p>"

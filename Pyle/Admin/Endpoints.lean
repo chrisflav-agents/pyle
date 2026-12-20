@@ -54,8 +54,8 @@ nothing.
 | `/admin/users/remove` | `{"name", "confirm"}` (`confirm` = `name`) | `200` what ended |
 | `/admin/invitations/create` | `{"name", "email"?, "displayName"?, "groups"?, "ttl"?}` | `201 {"url", "name", "expires"}` |
 | `/admin/invitations/revoke` | `{"handle"}` | `204` |
-| `/admin/clients/add` | `{"id", "name"?, "redirectUris", "postLogoutUris"?, "scopes"?, "public"?, "rs256"?, "minAcr"?}` | `201 {"id", "secret"?}` |
-| `/admin/clients/update` | `{"id", "name"?, "redirectUris"?, "postLogoutUris"?, "scopes"?, "minAcr"?}` | `204` |
+| `/admin/clients/add` | `{"id", "name"?, "redirectUris", "postLogoutUris"?, "scopes"?, "public"?, "rs256"?, "minAcr"?, "requiredGroups"?}` | `201 {"id", "secret"?}` |
+| `/admin/clients/update` | `{"id", "name"?, "redirectUris"?, "postLogoutUris"?, "scopes"?, "minAcr"?, "requiredGroups"?}` (`[]` admits everyone; the secret stays) | `204` |
 | `/admin/clients/remove` | `{"id", "confirm"}` (`confirm` = `id`) | `204` |
 | `/admin/keys/rotate` | `{"use"?}` (`es256`, `rs256`, `biscuit`; all three without) | `{"rotated"}` |
 | `/admin/audit/verify` | `{}` | `{"ok", "entries"}` or `{"ok": false, "error"}` |
@@ -495,10 +495,11 @@ def revokeInvitation : Handler := fun ctx r =>
 /-! ## Clients -/
 
 /-- A client's settings in the audit log's words. -/
-def clientSummary (kind alg : String) (minAcr : Acr) (scopes redirects postLogout : List String) :
-    String :=
+def clientSummary (kind alg : String) (minAcr : Acr)
+    (scopes redirects postLogout requiredGroups : List String) : String :=
   s!"{kind}, {alg}, min-acr {minAcr.shortName}; scopes: {showList scopes " "}; \
-    redirect URIs: {showList redirects " "}; post-logout URIs: {showList postLogout " "}"
+    redirect URIs: {showList redirects " "}; post-logout URIs: {showList postLogout " "}; \
+    required groups: {showList requiredGroups " "}"
 
 /-- `POST /admin/clients/add`: register a client, as `pyle client add` does
 — except that an id already registered is refused (`409`) rather than
@@ -510,10 +511,12 @@ def addClient : Handler := fun ctx r => withAdministrator ctx r .clientAdded fun
   orReply (optionalText j "name") fun name => orReply (stringsOf j "redirectUris") fun redirects =>
     orReply (stringsOf j "postLogoutUris") fun postLogout => orReply (stringsOf j "scopes")
     fun scopes => orReply (flag j "public") fun isPublic => orReply (flag j "rs256") fun rs256 =>
-    orReply (levelOf j "minAcr") fun minAcr => do
+    orReply (levelOf j "minAcr") fun minAcr => orReply (stringsOf j "requiredGroups")
+    fun requiredGroups => do
   let settings : ClientSettings :=
     { idTokenAlg := if rs256 then "RS256" else "ES256",
-      postLogoutRedirectUris := postLogout.getD [], minAcr := minAcr.getD .mfa }
+      postLogoutRedirectUris := postLogout.getD [], minAcr := minAcr.getD .mfa,
+      requiredGroups := (requiredGroups.getD []).eraseDups }
   let name := (name.map (·.trimAscii.toString)).getD id
   let res : Except String (Option (Option String)) ←
     tryCatch (Except.ok <$> Oidc.addClient ctx.store id name (redirects.getD [])
@@ -529,13 +532,14 @@ def addClient : Handler := fun ctx r => withAdministrator ctx r .clientAdded fun
     audit ctx r admin .clientAdded .success <|
       s!"client {id}: registered, " ++ clientSummary
         (if isPublic then "public" else "confidential") settings.idTokenAlg settings.minAcr
-        c.scopes c.redirectUris settings.postLogoutRedirectUris
+        c.scopes c.redirectUris settings.postLogoutRedirectUris settings.requiredGroups
     return .json (Json.mkObj ([("id", Json.str id)] ++
       (secret.map fun s => ("secret", Json.str s)).toList)) .created
 
 /-- `POST /admin/clients/update`: change a client's name, redirect URIs,
-post-logout addresses, scopes and minimum level (`Oidc.updateClient`); what
-the body leaves out stays. -/
+post-logout addresses, scopes and minimum level (`Oidc.updateClient`), and the
+groups it requires (`Oidc.setRequiredGroups`); what the body leaves out stays,
+and the secret always does. -/
 def updateClient : Handler := fun ctx r =>
     withAdministrator ctx r .clientChanged fun _ admin j => do
   let some id := (strField j "id").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
@@ -544,20 +548,28 @@ def updateClient : Handler := fun ctx r =>
   let settings := (← ctx.store.clientSettings id).getD {}
   orReply (optionalText j "name") fun name => orReply (stringsOf j "redirectUris") fun redirects =>
     orReply (stringsOf j "postLogoutUris") fun postLogout => orReply (stringsOf j "scopes")
-    fun scopes => orReply (levelOf j "minAcr") fun minAcr => do
+    fun scopes => orReply (levelOf j "minAcr") fun minAcr =>
+    orReply (stringsOf j "requiredGroups") fun requiredGroups => do
   let name := (name.map (·.trimAscii.toString)).getD c.name
   let redirects := redirects.getD c.redirectUris
   let postLogout := postLogout.getD settings.postLogoutRedirectUris
   let scopes := scopes.getD c.scopes
   let minAcr := minAcr.getD settings.minAcr
-  let res : Except String Bool ←
-    tryCatch (Except.ok <$> Oidc.updateClient ctx.store id name redirects scopes postLogout minAcr)
-      (fun e => pure (.error (toString e)))
+  let res : Except String Bool ← tryCatch (do
+      -- The groups are checked before anything is written.
+      let groups ← requiredGroups.mapM Oidc.checkRequiredGroups
+      if !(← Oidc.updateClient ctx.store id name redirects scopes postLogout minAcr) then
+        return .ok false
+      match groups with
+      | some gs => Except.ok <$> ctx.store.setClientRequiredGroups id gs
+      | none => return .ok true)
+    (fun e => pure (.error (toString e)))
   match res with
   | .error why => return badRequest why
   | .ok false => return noSuchClient
   | .ok true =>
     let some after ← ctx.store.findClient id | return noSuchClient
+    let afterGroups := ((← ctx.store.clientSettings id).getD {}).requiredGroups
     let changes :=
       (if c.name != after.name then [s!"name: \"{c.name}\" -> \"{after.name}\""] else []) ++
       (if c.redirectUris != after.redirectUris then
@@ -569,7 +581,10 @@ def updateClient : Handler := fun ctx r =>
       (if c.scopes != after.scopes then
         [s!"scopes: {showList c.scopes " "} -> {showList after.scopes " "}"] else []) ++
       (if settings.minAcr != minAcr then
-        [s!"min-acr: {settings.minAcr.shortName} -> {minAcr.shortName}"] else [])
+        [s!"min-acr: {settings.minAcr.shortName} -> {minAcr.shortName}"] else []) ++
+      (if settings.requiredGroups != afterGroups then
+        [s!"required groups: {showList settings.requiredGroups " "} -> \
+          {showList afterGroups " "}"] else [])
     unless changes.isEmpty do
       audit ctx r admin .clientChanged .success s!"client {id}: {"; ".intercalate changes}"
     return .noContent

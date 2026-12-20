@@ -1,4 +1,5 @@
 import Pyle.Oidc.IdToken
+import Pyle.Oidc.Client
 import Pyle.Token.Biscuit
 import Pyle.Audit
 
@@ -23,6 +24,26 @@ function of the code, so that a code presented a second time can name the
 family its first use began and have it revoked (RFC 6749 §4.1.2). -/
 def familyOfCode (codeHash : Store.SecretHash) : ByteArray :=
   LeanBiscuit.Sha256.hash ("pyle refresh family v1".toUTF8 ++ codeHash.bytes)
+
+/-- Whether a client admits an account (`admits`), by the groups the client
+requires now and the account is in now, so that an account taken out of the
+group loses the client at its next code, refresh or device poll.  A refusal
+is audited as `client-access-denied` with the account, the client and `step`
+— where it was refused — and the required groups, which are for the audit log
+only: what goes back to the client says no more than that the account is
+refused. -/
+def clientAdmits (ctx : Ctx) (r : Req) (clientId : String) (user : Store.User)
+    (step : String) : IO Bool := do
+  let settings := (← ctx.store.clientSettings clientId).getD {}
+  if admits settings user.groups then return true
+  Audit.log ctx r .clientAccessDenied .refused (userName := some user.name)
+    (detail := s!"client {clientId}: {step}: the account is in none of the groups it requires \
+      ({", ".intercalate settings.requiredGroups})")
+  return false
+
+/-- The description of the error a client gets for an account it does not
+admit: the same wherever it is refused, and naming no group. -/
+def notAdmittedDescription : String := "the account may not use this client"
 
 /-- Issue an access token, and an ID token if `openid` is in `scope`, for a
 user at a client, and answer with them and the refresh token `refresh`.
