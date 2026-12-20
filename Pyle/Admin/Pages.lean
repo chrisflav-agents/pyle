@@ -255,17 +255,28 @@ def invitationsPage : Handler := fun ctx r => withAdministratorPage ctx r fun _ 
 /-- A client's kind: confidential, with a secret, or public. -/
 def clientKind (c : Client) : String := if c.secretHash.isSome then "confidential" else "public"
 
+/-- Whom a client admits, for the tables: everyone, or the members of the
+groups it requires. -/
+def requiredGroupsText (st : ClientSettings) : String :=
+  if st.requiredGroups.isEmpty then "everyone"
+  else "members of " ++ escape (", ".intercalate st.requiredGroups)
+
+/-- What the field for a client's required groups explains. -/
+def requiredGroupsHint : String :=
+  "An account in none of them is refused at sign-in, and its refresh tokens stop working. \
+    Empty admits every account."
+
 /-- `GET /admin/clients`: every client, and registering one. -/
 def clientsPage : Handler := fun ctx r => withAdministratorPage ctx r fun _ _ => do
   let clients ← ctx.store.listClients
   let rows ← clients.toList.mapM fun c => do
     let st := (← ctx.store.clientSettings c.id).getD {}
     return row [s!"<a href=\"/admin/clients/{escape c.id}\">{escape c.id}</a>", escape c.name,
-      clientKind c, escape st.idTokenAlg, st.minAcr.shortName, listText c.scopes " ",
-      listText c.redirectUris "\n", listText st.postLogoutRedirectUris "\n"]
+      clientKind c, escape st.idTokenAlg, st.minAcr.shortName, requiredGroupsText st,
+      listText c.scopes " ", listText c.redirectUris "\n", listText st.postLogoutRedirectUris "\n"]
   return adminPage "admin-clients" "Clients" "clients" [] <|
-    table "Clients" ["Id", "Name", "Kind", "ID tokens", "Min level", "Scopes", "Redirect URIs",
-      "Post-logout URIs"] rows "No clients yet." ++
+    table "Clients" ["Id", "Name", "Kind", "ID tokens", "Min level", "Admits", "Scopes",
+      "Redirect URIs", "Post-logout URIs"] rows "No clients yet." ++
     "<h2>Register a client</h2>\n" ++
     field "client-id" "Client id" "" "Letters, digits, '-', '_' and '.', at most 64."
       (attrs := " maxlength=\"64\"") ++
@@ -277,6 +288,8 @@ def clientsPage : Handler := fun ctx r => withAdministratorPage ctx r fun _ _ =>
       "openid is required. Add email for services that need addresses, offline_access to keep \
         refresh tokens past sign-out, kleis for kleis attestations." ++
     levelSelect "client-min-acr" "The lowest level a session must reach" .mfa ++
+    field "client-required-groups" "Admit only members of these groups, separated by commas \
+      (optional)" "" requiredGroupsHint ++
     checkBox "client-public" "Public client (no secret, PKCE only)" ++
     checkBox "client-rs256" "Sign its ID tokens with RS256 rather than ES256" ++
     "<div class=\"buttons\">\n<button type=\"button\" id=\"client-add\">Register</button>\n\
@@ -295,7 +308,8 @@ def clientPage : Handler := fun ctx r => withAdministratorPage ctx r fun _ _ => 
   let st := (← ctx.store.clientSettings c.id).getD {}
   return adminPage "admin-client" c.id "clients" [("client", c.id)] <|
     s!"<p class=\"lead\">{escape c.name} · {clientKind c} · ID tokens signed with \
-      {escape st.idTokenAlg} · registered {formatDate c.created}</p>\n" ++
+      {escape st.idTokenAlg} · admits {requiredGroupsText st} · registered \
+      {formatDate c.created}</p>\n" ++
     "<h2>Settings</h2>\n" ++
     field "edit-name" "Name" c.name ++
     area "edit-redirects" "Redirect URIs, one per line" c.redirectUris ++
@@ -304,6 +318,8 @@ def clientPage : Handler := fun ctx r => withAdministratorPage ctx r fun _ _ => 
       "Taking a scope away does not reach the refresh tokens granted before: they keep it \
         until they expire or are revoked." ++
     levelSelect "edit-min-acr" "The lowest level a session must reach" st.minAcr ++
+    field "edit-required-groups" "Admit only members of these groups, separated by commas"
+      (", ".intercalate st.requiredGroups) requiredGroupsHint ++
     "<div class=\"buttons\">\n<button type=\"button\" id=\"client-save\">Save</button>\n\
       </div>\n" ++
     "<h2>Remove the client</h2>\n" ++

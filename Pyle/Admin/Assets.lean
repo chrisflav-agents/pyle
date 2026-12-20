@@ -182,6 +182,7 @@ function setupAdminClients() {
         postLogoutUris: linesOf(value('client-post-logout')),
         scopes: wordsOf(value('client-scopes')), public: checked('client-public'),
         rs256: checked('client-rs256'), minAcr: value('client-min-acr'),
+        requiredGroups: wordsOf(value('client-required-groups')),
       });
       show('client-created-id', data.id);
       if (data.secret) {
@@ -202,7 +203,7 @@ function setupAdminClient(body) {
       await adminAct('/admin/clients/update', {
         id: id, name: value('edit-name'), redirectUris: linesOf(value('edit-redirects')),
         postLogoutUris: linesOf(value('edit-post-logout')), scopes: wordsOf(value('edit-scopes')),
-        minAcr: value('edit-min-acr'),
+        minAcr: value('edit-min-acr'), requiredGroups: wordsOf(value('edit-required-groups')),
       });
       again();
     } catch (e) { failed(e); }

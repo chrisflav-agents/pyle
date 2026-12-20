@@ -59,7 +59,11 @@ reads the configuration file named by `--config`, or `$PYLE_CONFIG`, or
   [--rs256] [--post-logout <uri>]… [--min-acr <level>]` registers an OpenID
   Connect client and prints its secret, once.  `--min-acr` is the lowest level
   a session must reach to sign in to it: `mfa` (the default), `phr` or `phrh`,
-  or the identifier of one.
+  or the identifier of one.  `--require-group <g>`, repeatable, admits only
+  accounts in at least one of the groups named; without it every account is
+  admitted.
+* `pyle client update <id> --require-group <g>… | --no-require-group` sets or
+  clears the groups a client requires, keeping its secret and everything else.
 * `pyle client list` and `pyle client remove <id>`.
 * `pyle keys rotate [es256|rs256|biscuit]` promotes the waiting next key of
   each named use (all three by default) and announces a fresh one.
@@ -91,7 +95,10 @@ def usage : String :=
   "  audit verify                      check the audit log's hash chain\n" ++
   "  client add <id> --redirect <uri>... [--public] [--scope <s>]... [--name <n>]\n" ++
   "             [--rs256] [--post-logout <uri>]... [--min-acr mfa|phr|phrh]\n" ++
+  "             [--require-group <g>]...\n" ++
   "                                    register an OpenID Connect client\n" ++
+  "  client update <id> --require-group <g>... | --no-require-group\n" ++
+  "                                    admit only members of one of the groups, or everyone\n" ++
   "  client list                       list the clients\n" ++
   "  client remove <id>                remove a client and its tokens\n" ++
   "  keys rotate [es256|rs256|biscuit] promote the next signing key, announce a new one\n" ++
@@ -218,7 +225,7 @@ def userList (path : System.FilePath) : IO UInt32 := do
 /-- `pyle client add`. -/
 def clientAdd (path : System.FilePath) (id : String)
     (redirects scopes names postLogout : List String) (isPublic rs256 : Bool)
-    (minAcr : Option String) : IO UInt32 := do
+    (minAcr : Option String) (requiredGroups : List String) : IO UInt32 := do
   let minAcr ← match minAcr with
     | none => pure Acr.mfa
     | some m => match Acr.ofIdentifier? m with
@@ -229,7 +236,7 @@ def clientAdd (path : System.FilePath) (id : String)
   let store ← openStore path
   let settings : Store.ClientSettings :=
     { idTokenAlg := if rs256 then "RS256" else "ES256", postLogoutRedirectUris := postLogout,
-      minAcr }
+      minAcr, requiredGroups }
   let secret ← Oidc.registerClient store id (names.getLast?.getD id) redirects scopes isPublic
     settings (← Http.systemClock)
   match secret with
@@ -239,6 +246,35 @@ def clientAdd (path : System.FilePath) (id : String)
   | none => IO.println s!"pyle: registered the public client {id} (PKCE, no secret)"
   return 0
 
+/-- The groups a client requires, as `pyle client list` shows them: `-` for
+none, which admits everyone. -/
+def requiredGroupsText (groups : List String) : String :=
+  if groups.isEmpty then "-" else ",".intercalate groups
+
+/-- `pyle client update`: set the groups a client requires, or clear them
+(`clear`), and nothing else, so that its secret stays. -/
+def clientUpdate (path : System.FilePath) (id : String) (groups : List String) (clear : Bool) :
+    IO UInt32 := do
+  if clear == !groups.isEmpty then
+    IO.eprintln "pyle: client update takes either --require-group <g>... or --no-require-group"
+    return 2
+  let store ← openStore path
+  let some before ← store.clientSettings id
+    | IO.eprintln s!"pyle: there is no client {id}"
+      return 1
+  unless ← Oidc.setRequiredGroups store id groups do
+    IO.eprintln s!"pyle: there is no client {id}"
+    return 1
+  let after := ((← store.clientSettings id).getD {}).requiredGroups
+  if before.requiredGroups != after then
+    discard <| Audit.append store (← Http.systemClock)
+      { event := .clientChanged, outcome := .success, clientAddress := "cli",
+        detail := s!"client {id}: required groups: {requiredGroupsText before.requiredGroups} -> \
+          {requiredGroupsText after}" }
+  if after.isEmpty then IO.println s!"pyle: {id} admits every account"
+  else IO.println s!"pyle: {id} admits members of {", ".intercalate after}"
+  return 0
+
 /-- `pyle client list`. -/
 def clientList (path : System.FilePath) : IO UInt32 := do
   let store ← openStore path
@@ -246,6 +282,7 @@ def clientList (path : System.FilePath) : IO UInt32 := do
     let settings := (← store.clientSettings c.id).getD {}
     let kind := if c.secretHash.isSome then "confidential" else "public"
     IO.println s!"{c.id}\t{kind}\t{settings.idTokenAlg}\tmin-acr: {settings.minAcr.shortName}\t\
+      requires: {requiredGroupsText settings.requiredGroups}\t\
       scopes: {" ".intercalate c.scopes}\tredirects: {" ".intercalate c.redirectUris}"
   return 0
 
@@ -461,6 +498,8 @@ def main (args : List String) : IO UInt32 := do
   let (noDisplayName, args) := takeSwitch "--no-display-name" args
   let (users, args) := takeFlag "--user" args
   let (all, args) := takeSwitch "--all" args
+  let (requiredGroups, args) := takeFlag "--require-group" args
+  let (noRequiredGroup, args) := takeSwitch "--no-require-group" args
   let (yes, args) := takeSwitch "--yes" args
   -- Likewise --user, --all and --yes, which mean something to one or two
   -- commands each, and could do harm if a typo sent them elsewhere.
@@ -484,9 +523,19 @@ def main (args : List String) : IO UInt32 := do
     IO.eprintln "pyle: --email and --display-name are for user add, user set and invite; \
       --no-email and --no-display-name for user set only"
     return 2
+  -- --require-group is for the two commands that set a client's groups, and
+  -- --no-require-group for the one that changes them.
+  let (takesRequire, takesNoRequire) := match args with
+    | ["client", "add", _] => (true, false)
+    | ["client", "update", _] => (true, true)
+    | _ => (false, false)
+  if (!takesRequire && !requiredGroups.isEmpty) || (!takesNoRequire && noRequiredGroup) then
+    IO.eprintln "pyle: --require-group is for client add and client update, --no-require-group \
+      for client update"
+    return 2
   -- Groups reach Remote-Groups, datalog and tokens: only names of the plain
   -- alphabet are given out.
-  if let some g := groups.find? (!Config.validGroupName ·) then
+  if let some g := (groups ++ requiredGroups).find? (!Config.validGroupName ·) then
     IO.eprintln s!"pyle: '{g}' is not a group name (letters, digits, '-', '_' and '.', at \
       most 64, starting with a letter or digit)"
     return 2
@@ -517,7 +566,9 @@ def main (args : List String) : IO UInt32 := do
     | ["audit", "verify"] => auditVerify (← configPath configs)
     | ["client", "add", id] =>
       clientAdd (← configPath configs) id redirects scopes names postLogout isPublic rs256
-        minAcrs.getLast?
+        minAcrs.getLast? requiredGroups
+    | ["client", "update", id] =>
+      clientUpdate (← configPath configs) id requiredGroups noRequiredGroup
     | ["client", "list"] => clientList (← configPath configs)
     | ["client", "remove", id] => clientRemove (← configPath configs) id
     | "keys" :: "rotate" :: uses => keysRotate (← configPath configs) uses

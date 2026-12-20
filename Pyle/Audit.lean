@@ -95,6 +95,9 @@ inductive Event where
   | keysRotated
   /-- The audit log's hash chain checked from the administration pages. -/
   | auditVerified
+  /-- An account refused by a client because it is in none of the groups the
+  client requires. -/
+  | clientAccessDenied
   deriving BEq, Repr, Inhabited
 
 /-- The name stored for an event. -/
@@ -123,6 +126,7 @@ def Event.toString : Event → String
   | .invitationRevoked => "invitation-revoked"
   | .keysRotated => "keys-rotated"
   | .auditVerified => "audit-verified"
+  | .clientAccessDenied => "client-access-denied"
 
 instance : ToString Event := ⟨Event.toString⟩
 

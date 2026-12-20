@@ -1,4 +1,4 @@
-import Pyle.Oidc.Client
+import Pyle.Oidc.Issue
 import Pyle.Oidc.Pkce
 
 /-!
@@ -54,6 +54,14 @@ just happened satisfies it and the request does not loop, however many seconds
 sign-in takes.  The client still sees `auth_time` in the ID token and checks
 `max_age` against it.  A client that sends `pyle_auth_after` itself only asks
 for a fresher authentication than it needs.
+
+**The groups.**  A client may require its users to be in one of a set of
+groups (`ClientSettings.requiredGroups`, `pyle client add --require-group`).
+Once the session is good enough, an account in none of them is sent back to
+the client with `access_denied` (RFC 6749 §4.1.2.1) and no code
+(`clientAdmits`, which audits the refusal).  The check comes after sign-in,
+since until then pyle does not know whose the request is; a request already
+signed in goes through it just the same.
 
 A code is good once, for 60 seconds, and only for the client, redirect URI and
 code challenge it was issued with (the store binds them, `/token` checks them).
@@ -240,6 +248,8 @@ def authorizeParams (ctx : Ctx) (r : Req) (ps : List (String × String)) : IO Re
       return signinRedirect (Req.pathAndQuery r) none level
   let some user ← ctx.store.findUser s.user
     | return fail "server_error" "the account is gone"
+  unless ← clientAdmits ctx r clientId user "authorize" do
+    return fail "access_denied" notAdmittedDescription
   let code ← randomToken
   ctx.store.addCode (tokenHash code)
     { clientId, redirectUri, codeChallenge := challenge, user := user.id,
