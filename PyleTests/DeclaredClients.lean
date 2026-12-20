@@ -191,8 +191,10 @@ def reconcileTests : IO Unit := withCtx fun ctx _ => IO.FS.withTempDir fun dir =
   IO.FS.writeFile (dir / "files.secret") secret2
   let config := { config with clients := [filesClient (dir / "files.secret"), zulip, tv2] }
   let recs ← reconcileClients ctx.store config 30
-  checkEq "a changed configuration changes the clients that differ"
-    (recs.map (·.event.toString)) ["client-changed", "client-changed"]
+  checkEq "a changed configuration changes the clients that differ, revoking what was \
+      issued under the old secret"
+    (recs.map (·.detail.takeWhile (· != ':') |>.toString))
+    ["client files", "client files", "client tv"]
   let some files' ← ctx.store.findClient "files" | check "files exists" false
   check "a secret file's new content is a new secret"
     (files'.secretHash == some (tokenHash secret2))
@@ -246,6 +248,126 @@ def reconcileTests : IO Unit := withCtx fun ctx _ => IO.FS.withTempDir fun dir =
       d.startsWith "client manual: removed")
   checkEq "the audit chain is whole" ((← Audit.verify ctx.store).toOption.isSome) true
 
+/-- How many rows of `table` belong to the client `id`. -/
+def rowsOf (ctx : Ctx) (table id : String) : IO Int := ctx.store.run fun c => do
+  return ((← queryOne c s!"SELECT count(*) FROM {table} WHERE client_id = ?" #[id]
+    (colInt · 0)).getD 0)
+
+/-- Give the client `id` an authorization code, a refresh token and a device
+code for `user`, as if issued; `tag` keeps the hashes apart. -/
+def issueGrants (ctx : Ctx) (id : String) (user : UserId) (tag : UInt8) : IO Unit :=
+  ctx.store.run fun c => do
+    let h (k : UInt8) : ByteArray := ByteArray.mk (Array.replicate 32 (tag * 8 + k))
+    discard <| exec c
+      "INSERT INTO codes (code_hash, client_id, redirect_uri, code_challenge, user_id, scope, \
+        amr, auth_time, expires) VALUES (?, ?, 'https://x.example/cb', 'c', ?, 'openid', '[]', \
+        1, 9999999999)" #[h 1, id, user]
+    discard <| exec c
+      "INSERT INTO refresh_tokens (token_hash, family, client_id, user_id, scope, amr, \
+        auth_time, created, expires) VALUES (?, ?, ?, ?, 'openid', '[]', 1, 1, 9999999999)"
+      #[h 2, h 3, id, user]
+    discard <| exec c
+      "INSERT INTO device_codes (device_code_hash, user_code, client_id, scope, status, \
+        interval, expires) VALUES (?, ?, ?, 'openid', 'pending', 5, 9999999999)"
+      #[h 4, s!"CODE-{tag}", id]
+
+/-- What each of the client's tables holds for it: codes, refresh tokens,
+device codes. -/
+def grantsOf (ctx : Ctx) (id : String) : IO (List Int) :=
+  ["codes", "refresh_tokens", "device_codes"].mapM (rowsOf ctx · id)
+
+/-- A declared client whose authentication changes loses what was issued
+under the old one. -/
+def revocationTests : IO Unit := withCtx fun ctx _ => IO.FS.withTempDir fun dir => do
+  group "declared clients: revoking on a change of authentication"
+  let alice ← ctx.store.addUser "alice" [] 1
+  let secret1 := "first-secret-that-is-long-enough-0123456789"
+  IO.FS.writeFile (dir / "files.secret") secret1
+  let tv : DeclaredClient :=
+    { id := "tv", name := "TV", redirectUris := ["http://127.0.0.1/cb"] }
+  let config := { ctx.config with clients := [filesClient (dir / "files.secret"), tv] }
+  discard <| reconcileClients ctx.store config 10
+  issueGrants ctx "files" alice.id 1
+  issueGrants ctx "tv" alice.id 2
+  checkEq "the clients hold codes and tokens" (← grantsOf ctx "files", ← grantsOf ctx "tv")
+    ([1, 1, 1], [1, 1, 1])
+  -- A change that keeps the secret keeps the grants.
+  let config := { config with clients := [{ filesClient (dir / "files.secret") with
+    name := "Files!" }, tv] }
+  let recs ← reconcileClients ctx.store config 20
+  checkEq "a change other than the secret revokes nothing" (recs.length,
+    ← grantsOf ctx "files") (1, [1, 1, 1])
+  -- A new secret.
+  IO.FS.writeFile (dir / "files.secret" ) "second-secret-that-is-long-enough-0123456789"
+  let recs ← reconcileClients ctx.store config 30
+  checkEq "a new secret deletes the client's codes, refresh tokens and device codes"
+    (← grantsOf ctx "files") [0, 0, 0]
+  checkEq "and no other client's" (← grantsOf ctx "tv") [1, 1, 1]
+  check "the refresh-token family stays revoked" (← ctx.store.run fun c => do
+    return (← queryOne c "SELECT count(*) FROM revoked_families" #[] (colInt · 0)) == some 1)
+  checkEq "audited after the change, with what was revoked" (recs.map (·.detail))
+    ["client files: from the configuration: secret replaced",
+     "client files: its authentication changed, so 1 authorization codes, 1 refresh-token \
+       families and 1 device codes issued under the old one are revoked"]
+  check "in the audit log, from config" ((← configEntries ctx).any fun (e, d) =>
+    e == "client-changed" && d.startsWith "client files: its authentication changed")
+  -- Made public.
+  issueGrants ctx "files" alice.id 3
+  let config := { config with clients := [{ filesClient (dir / "files.secret") with
+    name := "Files!", secret := .none }, tv] }
+  let recs ← reconcileClients ctx.store config 40
+  checkEq "a client made public loses them too" (recs.length, ← grantsOf ctx "files")
+    (2, [0, 0, 0])
+  -- Made confidential: nothing is taken away.
+  let config := { config with clients := [{ filesClient (dir / "files.secret") with
+    name := "Files!", secret := .none },
+    { tv with secret := .hash (secretHashHex secret1) }] }
+  let recs ← reconcileClients ctx.store config 50
+  checkEq "a client made confidential keeps them" (recs.length, ← grantsOf ctx "tv")
+    (1, [1, 1, 1])
+  check "the planned change says nothing about revoking when only a public client gains a \
+    secret" (recs.all fun r => !containsStr r.detail "revoked")
+  check "no entry contains a secret" ((← Audit.entries ctx.store).all fun e =>
+    !containsStr e.detail secret1)
+  checkEq "the audit chain is whole" ((← Audit.verify ctx.store).toOption.isSome) true
+
+/-- The warnings at start. -/
+def startWarningTests : IO Unit := withCtx fun ctx _ => IO.FS.withTempDir fun dir => do
+  group "declared clients: warnings at start"
+  let secret := "a-secret-that-is-long-enough-for-pyle-0123"
+  IO.FS.writeFile (dir / "s") secret
+  IO.setAccessRights (dir / "s") { user := { read := true, write := true } }
+  let tv : DeclaredClient :=
+    { id := "tv", name := "TV", redirectUris := ["http://127.0.0.1/cb"] }
+  let config := { ctx.config with clients := [filesClient (dir / "s"), tv] }
+  checkEq "nothing to warn about at first" (← startWarnings ctx.store config) []
+  discard <| reconcileClients ctx.store config 10
+  checkEq "nor with a private secret file" (← startWarnings ctx.store config) []
+  let mode (u g o : IO.AccessRight) : IO.FileRight := ⟨u, g, o⟩
+  IO.setAccessRights (dir / "s") (mode ⟨true, true, false⟩ ⟨true, false, false⟩ {})
+  let ws ← startWarnings ctx.store config
+  check "a secret file its group may read is warned about" (ws.length == 1 && ws.all fun w =>
+    containsStr w "secretFile of the client 'files'" && containsStr w "mode 640" &&
+      !containsStr w secret)
+  IO.setAccessRights (dir / "s") { user := { read := true }, other := { read := true } }
+  checkEq "and one everyone may read" (← startWarnings ctx.store config).length 1
+  IO.setAccessRights (dir / "s") { user := { read := true } }
+  checkEq "a 0400 file is fine" (← startWarnings ctx.store config) []
+  check "a missing one is left to reconciling" ((← startWarnings ctx.store
+    { config with clients := [filesClient (dir / "nope")] }).all fun w =>
+      !containsStr w "secretFile")
+  let without := { config with clients := [filesClient (dir / "s")] }
+  let ws ← startWarnings ctx.store without
+  check "a client taken out of the configuration that stays is warned about"
+    (ws.length == 1 && ws.all fun w => containsStr w "the client 'tv' is no longer declared" &&
+      containsStr w "pyle client remove tv")
+  checkEq "not with exclusiveClients, which removes it"
+    (← startWarnings ctx.store { without with exclusiveClients := true }) []
+  discard <| reconcileClients ctx.store without 20
+  checkEq "nor once a start has marked it undeclared" (← startWarnings ctx.store without) []
+  checkEq "the mode test" (readableByOthers 0o600, readableByOthers 0o640,
+    readableByOthers 0o604, readableByOthers 0o620) (false, true, true, false)
+
 /-- A declared client is read-only on the administration pages. -/
 def declaredAdminTests : IO Unit := withCtx fun ctx _ => IO.FS.withTempDir fun dir => do
   group "declared clients: read-only"
@@ -275,6 +397,12 @@ def declaredAdminTests : IO Unit := withCtx fun ctx _ => IO.FS.withTempDir fun d
   checkEq "an id declared but not yet registered is refused too"
     (← adminPost ctx2 "/admin/clients/add" [("id", "later"),
       ("redirectUris", toJson ["https://l.example/cb"])] rid).status.toCode 409
+  checkEq "changing one is refused as declared, not as missing"
+    (← adminPost ctx2 "/admin/clients/update" [("id", "later"), ("name", "L")] rid).status.toCode
+    409
+  checkEq "an id neither declared nor registered is missing"
+    (← adminPost ctx2 "/admin/clients/update" [("id", "nobody"), ("name", "N")] rid).status.toCode
+    404
   let m ← adminPost ctx "/admin/clients/update" [("id", "manual"), ("name", "Mine")] rid
   checkEq "a client registered by hand can still be changed" m.status.toCode 204
   let list ← getPage ctx "/admin/clients" rid
@@ -313,6 +441,8 @@ def declaredClientTests : IO Unit := do
   declaredParseTests
   declaredFileTests
   reconcileTests
+  revocationTests
+  startWarningTests
   declaredAdminTests
   declaredMigrationTests
 

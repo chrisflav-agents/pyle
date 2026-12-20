@@ -334,7 +334,7 @@ def startWarnings (store : Store) (config : Config) : IO (List String) := do
       return mode.bind fun m =>
         if readableByOthers m then
           some s!"the secretFile of the client '{d.id}' ({path}) is readable by its group or \
-            by everyone (mode {String.mk (Nat.toDigits 8 m.toNat)}); make it 0600 or 0400"
+            by everyone (mode {String.ofList (Nat.toDigits 8 m.toNat)}); make it 0600 or 0400"
         else none
     | _ => return none
   return gone ++ files
