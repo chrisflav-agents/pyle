@@ -69,7 +69,9 @@ describes it).
   clients are declared in the configuration's `clients`; those are changed
   there only, and `client add`, `update` and `remove` refuse them.
 * `pyle client hash-secret` reads a secret on its standard input and prints
-  its SHA-256 in hexadecimal, the `secretHash` of a declared client.
+  its SHA-256 in hexadecimal, the `secretHash` of a declared client.  It
+  refuses a secret shorter than a `secretFile` may hold (`minSecretLength`):
+  the hash is unsalted and may sit in a configuration anyone can read.
 * `pyle keys rotate [es256|rs256|biscuit]` promotes the waiting next key of
   each named use (all three by default) and announces a fresh one.
 * `pyle keys list` lists the signing keys and their states.
@@ -320,17 +322,20 @@ def clientRemove (path : System.FilePath) (id : String) : IO UInt32 := do
 
 /-- `pyle client hash-secret`: the `secretHash` of the secret on the standard
 input (`Oidc.secretHashHex`), with the white space around it removed as it
-is from a `secretFile`.  The secret is read rather than taken as an
-argument, which would leave it in the shell's history and the process
+is from a `secretFile`, and refused if shorter than `Oidc.minSecretLength`.
+The secret is read rather than taken as an argument, which would leave it in the shell's history and the process
 list. -/
 def clientHashSecret : IO UInt32 := do
   let secret := (← (← IO.getStdin).readToEnd).trimAscii.toString
   if secret.isEmpty then
     IO.eprintln "pyle: give the secret on the standard input"
     return 2
+  -- The hash may sit in a configuration file anyone can read, and is
+  -- unsalted: only a long random secret keeps it from being guessed.
   if secret.length < Oidc.minSecretLength then
-    IO.eprintln s!"pyle: note: the secret has fewer than {Oidc.minSecretLength} characters; \
-      a declared secretFile would refuse it"
+    IO.eprintln s!"pyle: the secret has fewer than {Oidc.minSecretLength} characters; its \
+      hash could be guessed, so use a long random one (openssl rand -base64 32)"
+    return 2
   IO.println (Oidc.secretHashHex secret)
   return 0
 

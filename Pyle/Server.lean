@@ -250,10 +250,12 @@ def purge (ctx : Ctx) : IO Unit := do
   discard <| ctx.store.purgeForwardAuthCodes now
 
 /-- Make the clients in the database match those the configuration
-declares (`Oidc.reconcileClients`), printing what changed.  A secret file
-that cannot be read, or a database that cannot be written, stops the start:
-serving with clients other than the configured ones would be worse. -/
+declares (`Oidc.reconcileClients`), printing what changed, after the warnings
+of `Oidc.startWarnings` on the standard error.  A secret file that cannot be
+read, or a database that cannot be written, stops the start: serving with
+clients other than the configured ones would be worse. -/
 def reconcileClients (ctx : Ctx) : IO Unit := do
+  for w in ← Oidc.startWarnings ctx.store ctx.config do IO.eprintln s!"pyle: warning: {w}"
   let records ← Oidc.reconcileClients ctx.store ctx.config (← ctx.clock)
   for r in records do IO.println s!"pyle: {r.detail}"
 

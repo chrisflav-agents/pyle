@@ -552,8 +552,10 @@ def updateClient : Handler := fun ctx r =>
     withAdministrator ctx r .clientChanged fun _ admin j => do
   let some id := (strField j "id").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
     | return badRequest "'id' is missing"
-  let some c ← ctx.store.findClient id | return noSuchClient
+  -- Declared first, as `removeClient` does: a client the configuration
+  -- declares but that is not registered yet is refused, not missing.
   if ← Oidc.isDeclared ctx.store ctx.config id then return declaredClient id
+  let some c ← ctx.store.findClient id | return noSuchClient
   let settings := (← ctx.store.clientSettings id).getD {}
   orReply (optionalText j "name") fun name => orReply (stringsOf j "redirectUris") fun redirects =>
     orReply (stringsOf j "postLogoutUris") fun postLogout => orReply (stringsOf j "scopes")
