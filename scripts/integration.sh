@@ -293,6 +293,111 @@ done
 grep -aqF "email: alice@new.example.org; " "$WORK"/data/pyle.db*
 check $? "the removal is recorded with her address"
 
+echo
+echo "== clients declared in the configuration"
+# A second deployment of its own, so that its clients are the only ones.
+D="$WORK/declared"
+mkdir -p "$D/secrets"
+D_PORT="$(free_port)"
+D_SECRET="declared-secret-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+printf '%s\n' "$D_SECRET" > "$D/secrets/files"
+sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+OUT="$(printf '%s\n' "$D_SECRET" | "$PYLE" client hash-secret 2>&1)"
+[ "$OUT" = "$(sha "$D_SECRET")" ]
+check $? "pyle client hash-secret prints the SHA-256 of the secret, as sha256sum does" "$OUT"
+HASH_SECRET="hashed-secret-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+HASH="$(printf '%s' "$HASH_SECRET" | "$PYLE" client hash-secret)"
+cat > "$D/clients.json" <<EOF
+{
+  "files": {"name": "Files", "redirectUris": ["$REDIRECT"], "postLogoutUris": ["$BYE"],
+            "scopes": ["openid", "email"], "rs256": true, "minAcr": "phr",
+            "requireGroups": ["sftp"], "secretFile": "secrets/files"},
+  "zulip": {"name": "Zulip", "redirectUris": ["$REDIRECT"], "secretHash": "$HASH"},
+  "tv": {"name": "TV", "redirectUris": ["http://127.0.0.1/cb"], "public": true}
+}
+EOF
+d_config() {
+  cat > "$D/pyle.json" <<EOF
+{
+  "issuer": "http://localhost:$D_PORT",
+  "rpId": "localhost",
+  "origins": ["http://localhost:$D_PORT"],
+  "port": $D_PORT,
+  "database": "pyle.db",
+  "rootKeyFile": "root.key",
+  "clients": "clients.json"$1
+}
+EOF
+}
+# Start the second server, wait until it answers (or stops), and stop it.
+d_serve() {
+  "$PYLE" serve --config "$D/pyle.json" > "$D/serve.log" 2>&1 &
+  D_PID=$!
+  for _ in $(seq 100); do
+    curl -s -o /dev/null "http://127.0.0.1:$D_PORT/healthz" && break
+    kill -0 "$D_PID" 2>/dev/null || break
+    sleep 0.1
+  done
+  kill "$D_PID" 2>/dev/null; wait "$D_PID" 2>/dev/null
+}
+dp() { "$PYLE" "$@" --config "$D/pyle.json"; }
+d_hash() { python3 -I -c 'import sqlite3,sys;print(sqlite3.connect(sys.argv[1]).execute("SELECT lower(hex(secret_hash)) FROM clients WHERE id = ?", (sys.argv[2],)).fetchone()[0])' "$D/pyle.db" "$1"; }
+d_config ""
+dp init > "$D/init.log" 2>&1
+check $? "pyle init with declared clients" "$(cat "$D/init.log")"
+dp client add manual --public --redirect "$REDIRECT" > /dev/null 2>&1
+check $? "a client registered by hand alongside"
+d_serve
+grep -q "pyle: client files: registered from the configuration, confidential, RS256, min-acr phr" \
+  "$D/serve.log"
+check $? "pyle serve registers the declared clients and says so" "$(cat "$D/serve.log")"
+CLIENTS="$(dp client list 2>&1)"
+grep -q "^files	confidential	RS256	min-acr: phr	requires: sftp	.*	declared: yes$" <<< "$CLIENTS" &&
+  grep -q "^zulip	confidential	.*	declared: yes$" <<< "$CLIENTS" &&
+  grep -q "^tv	public	.*	declared: yes$" <<< "$CLIENTS" &&
+  grep -q "^manual	public	.*	declared: no$" <<< "$CLIENTS"
+check $? "pyle client list marks the declared clients" "$CLIENTS"
+[ "$(d_hash files)" = "$(sha "$D_SECRET")" ] && [ "$(d_hash zulip)" = "$HASH" ]
+check $? "a secret file's secret and a secret hash are stored as the same hash"
+for ARGS in "client add files --redirect $REDIRECT" "client update files --no-require-group" \
+    "client remove files"; do
+  OUT="$(dp $ARGS 2>&1)"
+  [ $? -eq 1 ] && grep -q "the client 'files' is declared in the configuration file" <<< "$OUT"
+  check $? "pyle $ARGS is refused" "$OUT"
+done
+[ "$(d_hash files)" = "$(sha "$D_SECRET")" ]
+check $? "and the secret stays"
+d_serve
+! grep -q "pyle: client" "$D/serve.log"
+check $? "a second start with the same configuration changes nothing" "$(cat "$D/serve.log")"
+D_SECRET2="declared-secret-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+printf '%s' "$D_SECRET2" > "$D/secrets/files"
+d_serve
+grep -q "pyle: client files: from the configuration: secret replaced$" "$D/serve.log" &&
+  [ "$(d_hash files)" = "$(sha "$D_SECRET2")" ]
+check $? "a new secret file rotates the secret on the next start" "$(cat "$D/serve.log")"
+d_config ', "exclusiveClients": true'
+d_serve
+grep -q "pyle: client manual: removed" "$D/serve.log" &&
+  ! grep -q "^manual	" <<< "$(dp client list 2>&1)"
+check $? "exclusiveClients removes the client registered by hand" "$(cat "$D/serve.log")"
+for S in "$D_SECRET" "$D_SECRET2" "$HASH_SECRET"; do
+  ! grep -aqF -- "$S" "$D"/pyle.db* "$D/serve.log"
+  check $? "no secret is in the database, its audit log or the server's output"
+done
+OUT="$(dp audit verify 2>&1)"
+check $? "the audit log of the reconciliations is an unbroken chain" "$OUT"
+printf 'short\n' > "$D/secrets/files"
+"$PYLE" serve --config "$D/pyle.json" > "$D/serve.log" 2>&1
+[ $? -ne 0 ] && grep -q "the secretFile of the client 'files'" "$D/serve.log" &&
+  ! grep -q "short$" "$D/serve.log"
+check $? "a secret file that is too short stops the start, without showing it" \
+  "$(cat "$D/serve.log")"
+sed -i 's/"redirectUris"/"redirectUri"/' "$D/clients.json"
+OUT="$(dp client list 2>&1)"
+[ $? -ne 0 ] && grep -q "'redirectUri' is not a key of a client" <<< "$OUT"
+check $? "an unknown key in a client is refused" "$OUT"
+
 kill -0 "$PYLE_PID" 2>/dev/null
 check $? "the server is still running"
 # Only the oversized body above may have failed a connection.
