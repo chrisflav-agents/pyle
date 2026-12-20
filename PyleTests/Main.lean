@@ -18,6 +18,7 @@ import PyleTests.QrCode
 import PyleTests.Hardening
 import PyleTests.Admin
 import PyleTests.ClientGroups
+import PyleTests.DeclaredClients
 
 /-!
 # The test driver
@@ -50,4 +51,5 @@ def main : IO UInt32 := do
   hardeningTests
   adminTests
   clientGroupTests
+  declaredClientTests
   report

@@ -25,56 +25,12 @@ namespace Oidc
 open Http
 open Store
 
-/-- Whether a client identifier is acceptable: 1 to 64 characters from ASCII
-letters, digits, `-`, `_` and `.`.  Identifiers appear in tokens, URLs and
-datalog, and a narrow alphabet keeps each of those encodings trivial. -/
-def validClientId (id : String) : Bool :=
-  !id.isEmpty && id.length ≤ 64 &&
-    id.all fun c => c.isAlphanum || c == '-' || c == '_' || c == '.'
-
-/-- The host of an absolute URI, if it has an authority. -/
-def uriHost (uri : String) : Option String := do
-  let [_, rest] := uri.splitOn "://" | none
-  let authority := (rest.splitOn "/").headD ""
-  let authority := (authority.splitOn "?").headD ""
-  let hostPort := ((authority.splitOn "@").getLast?).getD authority
-  if hostPort.startsWith "[" then
-    return ((hostPort.splitOn "]").headD "") ++ "]"
-  return (hostPort.splitOn ":").headD ""
-
-/-- Whether a redirect URI may be registered (RFC 6749 §3.1.2, RFC 8252): an
-absolute URI with no fragment, and `http` only for the loopback interface.  A
-private-use scheme (`com.example.app:/callback`) is accepted for native
-clients. -/
-def validRedirectUri (uri : String) : Bool :=
-  let scheme := (uri.splitOn ":").headD ""
-  !uri.contains '#' && !uri.any Char.isWhitespace && uri.contains ':' && !scheme.isEmpty &&
-    scheme.all (fun c => c.isAlphanum || c == '+' || c == '-' || c == '.') &&
-    (scheme.front.isAlpha) &&
-    (scheme != "http" ||
-      (uriHost uri).any fun h => h == "localhost" || h == "127.0.0.1" || h == "[::1]") &&
-    (scheme != "https" || (uriHost uri).any (!·.isEmpty))
-
-/-- The scopes a client gets when it is registered without naming any.  Not
-`email`: a client that is to learn addresses is registered with it named
-(`--scope email`), as `offline_access` and `kleis` are. -/
-def defaultScopes : List String := ["openid", "profile", "groups"]
-
 /-- Check what a client is registered or changed with: at least one redirect
 URI, each of them and each post-logout address acceptable
 (`validRedirectUri`), and scopes that include `openid` and are all ones pyle
 knows (`scopesSupported`).  Throws the reason. -/
 def checkClient (redirectUris postLogout scopes : List String) : IO Unit := do
-  if redirectUris.isEmpty then throw (.userError "a client needs at least one redirect URI")
-  for u in redirectUris ++ postLogout do
-    unless validRedirectUri u do
-      throw (.userError s!"'{u}' is not an acceptable redirect URI (absolute, no fragment, \
-        http only for the loopback)")
-  for s in scopes do
-    unless scopesSupported.contains s do
-      throw (.userError s!"'{s}' is not a scope pyle knows (it knows \
-        {", ".intercalate scopesSupported})")
-  unless scopes.contains "openid" do throw (.userError "a client's scopes include openid")
+  if let some why := clientProblem redirectUris postLogout scopes then throw (.userError why)
 
 /-- Whether a client admits an account in `groups`: always, when it requires
 no group, and otherwise when the account is in at least one of those it

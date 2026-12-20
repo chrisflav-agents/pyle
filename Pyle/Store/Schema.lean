@@ -422,10 +422,22 @@ def migration10 : Migration where
     "ALTER TABLE clients ADD COLUMN required_groups TEXT NOT NULL DEFAULT '[]'"
   ]
 
+/-- Whether a client is declared in the configuration (`clients`), and so
+changed only by editing the configuration: the reconciliation at start
+(`Oidc.reconcileClients`) sets it for the declared clients and clears it for
+the others.  Every client registered before this migration was registered by
+hand, so it starts undeclared. -/
+def migration11 : Migration where
+  version := 11
+  description := "clients declared in the configuration"
+  statements := [
+    "ALTER TABLE clients ADD COLUMN declared INTEGER NOT NULL DEFAULT 0"
+  ]
+
 /-- Every migration, in order.  Append only. -/
 def migrations : List Migration :=
   [migration1, migration2, migration3, migration4, migration5, migration6, migration7,
-   migration8, migration9, migration10]
+   migration8, migration9, migration10, migration11]
 
 /-- The version a fully migrated database is at. -/
 def schemaVersion : Nat := (migrations.map (·.version)).foldl max 0

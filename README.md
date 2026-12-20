@@ -206,7 +206,7 @@ lists; pending invitations are named by the hash of their token.
 | `GET /admin` | the accounts: name, display name, email address, groups, disabled, authenticators, the level the account can sign in at, created, last active |
 | `GET /admin/users/<name>` | one account: email address and display name, groups, disable or enable, end its sessions (each, or all with its tokens), its ways in, remove (typing its name to confirm) |
 | `GET /admin/invitations` | make an invitation (name, email address, display name, groups, lifetime) and see its link once; the pending ones, without their tokens, each can be withdrawn |
-| `GET /admin/clients`, `GET /admin/clients/<id>` | the OpenID Connect clients (id, name, kind, ID-token algorithm, minimum level, whom it admits, scopes, redirect and post-logout URIs); register one as `client add` does, its secret shown once; change its name, addresses, scopes, minimum level and required groups, keeping its secret; remove it (typing its id) |
+| `GET /admin/clients`, `GET /admin/clients/<id>` | the OpenID Connect clients (id, name, kind, ID-token algorithm, minimum level, whom it admits, scopes, redirect and post-logout URIs); whether it is declared in the configuration; register one as `client add` does, its secret shown once; change its name, addresses, scopes, minimum level and required groups, keeping its secret; remove it (typing its id) — except a client declared in the configuration, which is shown read-only |
 | `GET /admin/audit?page=<n>` | the audit log, newest first, fifty entries a page (a page past the last is the last), and the last check of its chain, with a button for another: viewing does not read the whole log |
 | `GET /admin/keys` | the signing keys and their states; rotate one use or all three |
 | `GET /admin/assets/admin.js` | the pages' script, for administrators only |
@@ -221,9 +221,9 @@ lists; pending invitations are named by the hash of their token.
 | `/admin/users/remove` | `{"name", "confirm"}`, `confirm` the name again | `200` as above; `400 confirmation_required`; `409 last_administrator` |
 | `/admin/invitations/create` | `{"name", "email"?, "displayName"?, "groups"?, "ttl"?}` (`7d` by default, at most `90d`, as for `pyle invite`) | `201 {"url", "name", "expires"}`; `409 name_taken` |
 | `/admin/invitations/revoke` | `{"handle"}` | `204` |
-| `/admin/clients/add` | `{"id", "name"?, "redirectUris", "postLogoutUris"?, "scopes"?, "public"?, "rs256"?, "minAcr"?, "requiredGroups"?}` | `201 {"id", "secret"?}`; `409 client_exists`: an id is checked and inserted in one transaction, and never replaced, as `pyle client add` replaces it |
-| `/admin/clients/update` | `{"id", "name"?, "redirectUris"?, "postLogoutUris"?, "scopes"?, "minAcr"?, "requiredGroups"?}`, what is left out staying, the secret always; scopes given must include `openid` (an empty list is refused, not read as the defaults); `requiredGroups: []` admits every account | `204` |
-| `/admin/clients/remove` | `{"id", "confirm"}`, `confirm` the id again | `204` |
+| `/admin/clients/add` | `{"id", "name"?, "redirectUris", "postLogoutUris"?, "scopes"?, "public"?, "rs256"?, "minAcr"?, "requiredGroups"?}` | `201 {"id", "secret"?}`; `409 client_exists`: an id is checked and inserted in one transaction, and never replaced, as `pyle client add` replaces it; `409 client_declared` for an id the configuration declares |
+| `/admin/clients/update` | `{"id", "name"?, "redirectUris"?, "postLogoutUris"?, "scopes"?, "minAcr"?, "requiredGroups"?}`, what is left out staying, the secret always; scopes given must include `openid` (an empty list is refused, not read as the defaults); `requiredGroups: []` admits every account | `204`; `409 client_declared` for a client declared in the configuration |
+| `/admin/clients/remove` | `{"id", "confirm"}`, `confirm` the id again | `204`; `409 client_declared` for a client declared in the configuration |
 | `/admin/keys/rotate` | `{"use"?}`: `es256`, `rs256` or `biscuit`, all three without | `{"rotated": [{"use", "promoted", "announced"}]}` |
 | `/admin/audit/verify` | `{}` | `{"ok", "entries"}` or `{"ok": false, "error"}`, and an `audit-verified` entry the audit page shows |
 
@@ -370,8 +370,11 @@ pyle client update zulip --require-group zulip [--require-group <group>]...
 pyle client update zulip --no-require-group
 pyle client list
 pyle client remove taxis
+pyle client hash-secret < secret-file
 ```
 
+Clients can also be declared in the configuration file instead (see [Clients
+declared in the configuration](#clients-declared-in-the-configuration)).
 `client add` prints a confidential client's secret once; pyle keeps only its
 hash.  Run again with an id already registered, it replaces that client and
 its secret (the administration pages refuse instead).  Scopes default to `openid profile groups`, and must be ones pyle knows
@@ -484,6 +487,87 @@ that reach it.  Under `prompt=none` the client gets `login_required` instead
 `max_age=0` is `prompt=login`; when the authentication is too old, the way back
 carries `pyle_auth_after=<time>` instead of `prompt` and `max_age`, so it
 cannot loop.
+
+### Clients declared in the configuration
+
+Rather than registering clients by hand, a deployment can declare them in
+`pyle.json`, under `clients` — an object from client ids to clients — or in a
+file that `clients` names (`"clients": "clients.json"`, relative to the
+configuration's directory, holding the same object).  Every field:
+
+```json
+{
+  "clients": {
+    "zulip": {
+      "name": "Zulip",
+      "redirectUris": ["https://chat.example.org/complete/oidc/"],
+      "postLogoutUris": ["https://chat.example.org/"],
+      "scopes": ["openid", "profile", "email"],
+      "rs256": false,
+      "minAcr": "mfa",
+      "requireGroups": ["zulip"],
+      "secretFile": "/run/secrets/pyle-zulip"
+    },
+    "files": {
+      "name": "Files",
+      "redirectUris": ["https://files.example.org/oauth/callback"],
+      "secretHash": "3735e4f38c39f873617432f95dde1fbffbae8faab494e71c57589445f7bef889"
+    },
+    "taxis-cli": {
+      "name": "Taxis CLI",
+      "redirectUris": ["http://127.0.0.1/callback"],
+      "public": true
+    }
+  },
+  "exclusiveClients": false
+}
+```
+
+| Field | | |
+| --- | --- | --- |
+| `name` | required | shown on the sign-in and consent pages |
+| `redirectUris` | required | at least one; compared byte for byte, `http` only for the loopback (as `--redirect`) |
+| `postLogoutUris` | optional, none | as `--post-logout` |
+| `scopes` | optional, `openid profile groups` | ones pyle knows, `openid` among them (as `--scope`) |
+| `public` | optional, `false` | a public client: PKCE only, and no secret |
+| `rs256` | optional, `false` | sign its ID tokens with RS256 (as `--rs256`) |
+| `minAcr` | optional, `mfa` | `mfa`, `phr`, `phrh` or an identifier (as `--min-acr`) |
+| `requireGroups` | optional, none | admit only members of one of these groups (as `--require-group`) |
+| `secretFile` | one of these two, for a confidential client | a file holding the secret itself (at least 32 characters, the white space around it ignored), read at each start and never logged — with sops-nix, a secret's path |
+| `secretHash` | | the secret's SHA-256 in hexadecimal, which is what pyle stores, so the configuration holds no secret at all |
+
+Each client is checked when the configuration is read, by the rules `client
+add` follows, and so is every key: an unknown one (a misspelt
+`redirectUri`) is refused, and so is a confidential client with neither or
+both of `secretFile` and `secretHash`.  The hash of a secret is what `pyle
+client hash-secret` prints for the secret given on its standard input, and the
+same as `sha256sum` prints:
+
+```sh
+openssl rand -base64 32 > files.secret        # give the service this secret
+pyle client hash-secret < files.secret        # and pyle this hash
+printf %s "$(cat files.secret)" | sha256sum   # the same
+```
+
+When `pyle serve` starts, it makes the database match, in one transaction: a
+declared client that is missing is registered, one that differs is changed
+to match (its grants stay, as with `client update`), and one that matches is
+left alone, so a restart with the same configuration changes nothing.  Each
+change is printed and audited from `config`, saying what changed — for a
+secret only `secret replaced`.  Changing the content of a `secretFile` (or a
+`secretHash`) therefore rotates the client's secret at the next start.  A
+secret file that cannot be read, or holds too short a secret, stops the
+start with the client named and nothing changed.
+
+A declared client is read-only everywhere else: `client add`, `client update`
+and `client remove` refuse it, and so do the administration pages and their
+endpoints (`409 client_declared`), saying it is declared in the configuration
+file.  `client list` ends each line with `declared: yes` or `declared: no`,
+and the pages show where each client is declared.  Clients registered by hand
+stay, and remain changeable; a client taken out of `clients` stays too, no
+longer read-only.  With `"exclusiveClients": true` every client the
+configuration does not declare is removed at start instead, with its codes
+and tokens, each removal audited.
 
 ## Access tokens
 
@@ -661,7 +745,9 @@ one, never outlives the session's absolute timeout, and it is renewed while in
 use, see [Forward authentication](#forward-authentication)),
 `forwardAuthRenewByRedirect` (`true`; `false` behind nginx, see there) and
 `forwardAuthSecret` (none; at least 16 characters, and required when
-`forwardAuthHosts` is set).
+`forwardAuthHosts` is set), `clients` (none) and `exclusiveClients`
+(`false`; see [Clients declared in the
+configuration](#clients-declared-in-the-configuration)).
 
 
 

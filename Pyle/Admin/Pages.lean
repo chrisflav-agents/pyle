@@ -271,12 +271,17 @@ def clientsPage : Handler := fun ctx r => withAdministratorPage ctx r fun _ _ =>
   let clients ← ctx.store.listClients
   let rows ← clients.toList.mapM fun c => do
     let st := (← ctx.store.clientSettings c.id).getD {}
+    let source :=
+      if ← Oidc.isDeclared ctx.store ctx.config c.id then "configuration" else "by hand"
     return row [s!"<a href=\"/admin/clients/{escape c.id}\">{escape c.id}</a>", escape c.name,
       clientKind c, escape st.idTokenAlg, st.minAcr.shortName, requiredGroupsText st,
-      listText c.scopes " ", listText c.redirectUris "\n", listText st.postLogoutRedirectUris "\n"]
+      listText c.scopes " ", listText c.redirectUris "\n", listText st.postLogoutRedirectUris "\n",
+      source]
   return adminPage "admin-clients" "Clients" "clients" [] <|
     table "Clients" ["Id", "Name", "Kind", "ID tokens", "Min level", "Admits", "Scopes",
-      "Redirect URIs", "Post-logout URIs"] rows "No clients yet." ++
+      "Redirect URIs", "Post-logout URIs", "Declared in"] rows "No clients yet." ++
+    "<p class=\"hint\">A client declared in the configuration file is changed there, and \
+      pyle restarted; it cannot be changed or removed here.</p>\n" ++
     "<h2>Register a client</h2>\n" ++
     field "client-id" "Client id" "" "Letters, digits, '-', '_' and '.', at most 64."
       (attrs := " maxlength=\"64\"") ++
@@ -306,10 +311,20 @@ def clientPage : Handler := fun ctx r => withAdministratorPage ctx r fun _ _ => 
     | return adminPage "admin-missing" "No such client" "clients" []
         s!"<p>There is no client <strong>{escape id}</strong>.</p>" .notFound
   let st := (← ctx.store.clientSettings c.id).getD {}
-  return adminPage "admin-client" c.id "clients" [("client", c.id)] <|
-    s!"<p class=\"lead\">{escape c.name} · {clientKind c} · ID tokens signed with \
+  let lead := s!"<p class=\"lead\">{escape c.name} · {clientKind c} · ID tokens signed with \
       {escape st.idTokenAlg} · admits {requiredGroupsText st} · registered \
-      {formatDate c.created}</p>\n" ++
+      {formatDate c.created}</p>\n"
+  if ← Oidc.isDeclared ctx.store ctx.config c.id then
+    return adminPage "admin-client" c.id "clients" [("client", c.id)] <|
+      lead ++
+      "<p class=\"notice\" id=\"client-declared\">This client is declared in the \
+        configuration file. Change it there and restart pyle; it cannot be changed or removed \
+        here.</p>\n" ++
+      table "Settings" ["Redirect URIs", "Post-logout URIs", "Scopes", "Min level"]
+        [row [listText c.redirectUris "\n", listText st.postLogoutRedirectUris "\n",
+          listText c.scopes " ", st.minAcr.shortName]] ""
+  return adminPage "admin-client" c.id "clients" [("client", c.id)] <|
+    lead ++
     "<h2>Settings</h2>\n" ++
     field "edit-name" "Name" c.name ++
     area "edit-redirects" "Redirect URIs, one per line" c.redirectUris ++
