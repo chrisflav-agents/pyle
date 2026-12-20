@@ -392,6 +392,32 @@ grants too.  `amr` stays RFC
 8176's, and `pyle_account_acr` names the account's strongest level, in the ID
 token and at `userinfo`.
 
+**Groups.**  A client may require groups (`pyle client add --require-group`,
+`pyle client update`, `requiredGroups` on the administration pages): an
+account must be a member of at least one of them to use the client, and with
+none required, as for every client registered before the setting existed,
+every account may.  This is what keeps a service that creates an account for
+every login it sees — Zulip's `auto_signup` — to the people in one group,
+when the service cannot filter on the `groups` claim itself.  The check is
+pyle's, at every point where something is issued for the client, with the
+groups as they stand then: at `/authorize`, after the session and before a
+code, a refusal going back to the client as `access_denied` (RFC 6749
+§4.1.2.1) — a session that is already signed in goes through the same check;
+at `/token` for a code (`invalid_grant`), for every refresh (`invalid_grant`,
+and the family revoked, so an account taken out of the group loses the client
+at its next refresh), and for a device poll (`access_denied`); and on the
+device page, which does not offer the client to such an account.  The
+refusal is audited (`client-access-denied`) with the account, the client,
+where it happened and the groups required; what the client receives names no
+group.  Access tokens already issued stay valid until they expire
+(`accessTokenSeconds`, an hour by default).
+
+The rule is a list of groups rather than a datalog policy like forward
+authentication's (§5.3): "any of these groups" is all that the services
+behind pyle have asked for, a list reads the same in `client list`, the pages
+and the audit log, and it cannot be written so that it admits more than its
+author meant.  A policy could be added beside it if a client ever needs one.
+
 ### 5.2 Biscuits for our own services
 
 orchestra, taxis and diff-reviewer are ours, and they can do better than a JWT.
@@ -665,7 +691,7 @@ SQLite, one file, through `leansqlite`, which bundles the amalgamation.  (The
 | `recovery_codes` | user, HMAC, spent-at |
 | `sessions` | id hash, user, amr, auth_time, created, last seen, client hints |
 | `challenges` | challenge, purpose, user, expiry, for a registration the kind asked for and for an invitation's the user handle given — deleted on first use |
-| `clients` | OIDC clients: id, secret hash, redirect URIs, allowed scopes, minimum level |
+| `clients` | OIDC clients: id, secret hash, redirect URIs, allowed scopes, minimum level, the groups it requires (none: everyone) |
 | `codes`, `refresh_tokens` | hashes only, with the binding fields of §5.1 |
 | `keys` | encrypted signing keys, state (next/current/previous) |
 | `root_key` | one row: the fingerprint of the root key the database is sealed under, never the key (§6.4) |

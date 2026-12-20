@@ -83,7 +83,8 @@ inductive Event where
   | rootKeyRotated
   /-- A client registered from the administration pages. -/
   | clientAdded
-  /-- A client's name, addresses, scopes or minimum level changed. -/
+  /-- A client's name, addresses, scopes, minimum level or required groups
+  changed. -/
   | clientChanged
   /-- A client removed, with its codes and tokens. -/
   | clientRemoved
