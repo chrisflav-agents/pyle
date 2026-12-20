@@ -534,14 +534,17 @@ configuration's directory, holding the same object).  Every field:
 | `minAcr` | optional, `mfa` | `mfa`, `phr`, `phrh` or an identifier (as `--min-acr`) |
 | `requireGroups` | optional, none | admit only members of one of these groups (as `--require-group`) |
 | `secretFile` | one of these two, for a confidential client | a file holding the secret itself (at least 32 characters, the white space around it ignored), read at each start and never logged — with sops-nix, a secret's path |
-| `secretHash` | | the secret's SHA-256 in hexadecimal, which is what pyle stores, so the configuration holds no secret at all |
+| `secretHash` | | the SHA-256 of a long random secret, in hexadecimal, which is what pyle stores, so the configuration holds no secret at all |
 
 Each client is checked when the configuration is read, by the rules `client
 add` follows, and so is every key: an unknown one (a misspelt
 `redirectUri`) is refused, and so is a confidential client with neither or
 both of `secretFile` and `secretHash`.  The hash of a secret is what `pyle
 client hash-secret` prints for the secret given on its standard input, and the
-same as `sha256sum` prints:
+same as `sha256sum` prints.  The hash is unsalted and the configuration may be
+readable by anyone on the host (the Nix store is), so it is only as good as
+the secret is unguessable: use a random secret of at least 32 characters, as
+below; `client hash-secret` refuses a shorter one.
 
 ```sh
 openssl rand -base64 32 > files.secret        # give the service this secret
@@ -555,9 +558,20 @@ to match (its grants stay, as with `client update`), and one that matches is
 left alone, so a restart with the same configuration changes nothing.  Each
 change is printed and audited from `config`, saying what changed — for a
 secret only `secret replaced`.  Changing the content of a `secretFile` (or a
-`secretHash`) therefore rotates the client's secret at the next start.  A
-secret file that cannot be read, or holds too short a secret, stops the
-start with the client named and nothing changed.
+`secretHash`) therefore rotates the client's secret at the next start.  When
+a client's secret is replaced, or a confidential client is made public, the
+same transaction also deletes its authorization codes, refresh tokens and
+device codes — whoever held the old secret could otherwise still redeem them —
+and audits how many, never a secret; the people using the client sign in to it
+again.  A public client made confidential keeps them.  A secret file that
+cannot be read, or holds too short a secret, stops the start with the client
+named and nothing changed.
+
+Before that, the start warns on the standard error about a `secretFile` its
+group or everyone may read (make it `0600` or `0400`, owned by pyle's user),
+and about a client an earlier start declared that is no longer in `clients`:
+it stays registered and can still sign people in until it is removed, by
+`client remove` or `exclusiveClients`.
 
 A declared client is read-only everywhere else: `client add`, `client update`
 and `client remove` refuse it, and so do the administration pages and their

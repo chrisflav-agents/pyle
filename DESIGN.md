@@ -383,7 +383,12 @@ client's secret is a file read at start (a sops secret on the host), or only
 its SHA-256 — the very value the database stores, so a hash-only declaration
 needs nothing pyle does not already keep.  A secret file is compared by its
 hash with what is stored, so new content is a new secret at the next start,
-recorded as `secret replaced` and never shown.  Secret files are all read
+recorded as `secret replaced` and never shown.  Replacing a secret, or
+making a client public, also deletes the client's authorization codes,
+refresh tokens (their families recorded as revoked) and device codes in the
+same transaction: they were issued to whoever proved the old secret, and a
+leaked secret is the usual reason to replace one, so the new one has to cut
+them off.  Secret files are all read
 before the transaction begins, and any failure — an unreadable file, a
 secret under 32 characters — stops the start with nothing changed.  A
 declared client is marked so in the database (migration 11) and is read-only
