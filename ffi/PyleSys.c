@@ -95,6 +95,16 @@ LEAN_EXPORT lean_obj_res pyle_sys_lock(b_lean_obj_arg path, uint8_t wait, lean_o
     }
 }
 
+/* The permission bits of the file `path` names (following symbolic links,
+ * as reading it does), for warning about a secret file others may read. */
+LEAN_EXPORT lean_obj_res pyle_sys_file_mode(b_lean_obj_arg path, lean_obj_arg w) {
+    (void)w;
+    struct stat st;
+    if (stat(lean_string_cstr(path), &st) != 0)
+        return lean_io_result_mk_error(lean_decode_io_error(errno, path));
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(st.st_mode & 07777)));
+}
+
 /* Release a lock taken by `pyle_sys_lock`. */
 LEAN_EXPORT lean_obj_res pyle_sys_unlock(uint32_t fd, lean_obj_arg w) {
     (void)w;

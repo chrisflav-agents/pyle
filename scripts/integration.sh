@@ -305,6 +305,9 @@ sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
 OUT="$(printf '%s\n' "$D_SECRET" | "$PYLE" client hash-secret 2>&1)"
 [ "$OUT" = "$(sha "$D_SECRET")" ]
 check $? "pyle client hash-secret prints the SHA-256 of the secret, as sha256sum does" "$OUT"
+OUT="$(printf 'too-short\n' | "$PYLE" client hash-secret 2>&1)"
+[ $? -ne 0 ] && grep -q "fewer than 32 characters" <<< "$OUT" && ! grep -q "too-short" <<< "$OUT"
+check $? "pyle client hash-secret refuses a short secret, without showing it" "$OUT"
 HASH_SECRET="hashed-secret-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 HASH="$(printf '%s' "$HASH_SECRET" | "$PYLE" client hash-secret)"
 cat > "$D/clients.json" <<EOF
@@ -351,6 +354,12 @@ d_serve
 grep -q "pyle: client files: registered from the configuration, confidential, RS256, min-acr phr" \
   "$D/serve.log"
 check $? "pyle serve registers the declared clients and says so" "$(cat "$D/serve.log")"
+chmod 644 "$D/secrets/files"
+d_serve
+grep -q "pyle: warning: the secretFile of the client 'files' .* is readable by its group or by everyone (mode 644)" \
+  "$D/serve.log"
+check $? "pyle serve warns about a secret file others may read" "$(cat "$D/serve.log")"
+chmod 600 "$D/secrets/files"
 CLIENTS="$(dp client list 2>&1)"
 grep -q "^files	confidential	RS256	min-acr: phr	requires: sftp	.*	declared: yes$" <<< "$CLIENTS" &&
   grep -q "^zulip	confidential	.*	declared: yes$" <<< "$CLIENTS" &&
@@ -368,7 +377,7 @@ done
 [ "$(d_hash files)" = "$(sha "$D_SECRET")" ]
 check $? "and the secret stays"
 d_serve
-! grep -q "pyle: client" "$D/serve.log"
+! grep -q "pyle: client" "$D/serve.log" && ! grep -q "warning" "$D/serve.log"
 check $? "a second start with the same configuration changes nothing" "$(cat "$D/serve.log")"
 D_SECRET2="declared-secret-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 printf '%s' "$D_SECRET2" > "$D/secrets/files"
@@ -376,6 +385,18 @@ d_serve
 grep -q "pyle: client files: from the configuration: secret replaced$" "$D/serve.log" &&
   [ "$(d_hash files)" = "$(sha "$D_SECRET2")" ]
 check $? "a new secret file rotates the secret on the next start" "$(cat "$D/serve.log")"
+grep -q "pyle: client files: its authentication changed, so 0 authorization codes, 0 refresh-token families and 0 device codes issued under the old one are revoked$" \
+  "$D/serve.log"
+check $? "and revokes what was issued under the old one" "$(cat "$D/serve.log")"
+cp "$D/clients.json" "$D/clients.json.all"
+python3 -I -c 'import json,sys;p=sys.argv[1];c=json.load(open(p));del c["tv"];json.dump(c,open(p,"w"))' \
+  "$D/clients.json"
+d_serve
+grep -q "pyle: warning: the client 'tv' is no longer declared in the configuration, but stays registered" \
+  "$D/serve.log" && grep -q "pyle: client tv: no longer declared" "$D/serve.log" &&
+  grep -q "^tv	public	.*	declared: no$" <<< "$(dp client list 2>&1)"
+check $? "a client taken out of the configuration stays, with a warning" "$(cat "$D/serve.log")"
+mv "$D/clients.json.all" "$D/clients.json"
 d_config ', "exclusiveClients": true'
 d_serve
 grep -q "pyle: client manual: removed" "$D/serve.log" &&
