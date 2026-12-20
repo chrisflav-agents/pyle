@@ -31,7 +31,7 @@ def refusedWith (clients part : String) (extra : String := "") : Bool :=
   | .error e => containsStr e part
   | .ok _ => false
 
-/-- A secret hash, in hexadecimal: the SHA-256 of `"a"` repeated. -/
+/-- The `secretHash` of a secret. -/
 def hashOf (secret : String) : String := secretHashHex secret
 
 /-- Reading and checking `clients`. -/
@@ -172,7 +172,8 @@ def reconcileTests : IO Unit := withCtx fun ctx _ => IO.FS.withTempDir fun dir =
   let some t ← ctx.store.findClient "tv" | check "tv exists" false
   check "a public client has no secret" t.secretHash.isNone
   checkEq "and its level" ((← ctx.store.clientSettings "tv").map (·.minAcr)) (some Acr.phr)
-  check "all three are marked declared" ((← ["files", "zulip", "tv"].allM ctx.store.clientDeclared))
+  check "all three are marked declared"
+    (← ["files", "zulip", "tv"].allM ctx.store.clientDeclared)
   check "the hand-registered client stays, undeclared"
     ((← ctx.store.findClient "manual").isSome && !(← ctx.store.clientDeclared "manual"))
   let entries ← configEntries ctx

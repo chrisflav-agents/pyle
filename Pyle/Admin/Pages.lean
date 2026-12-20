@@ -271,7 +271,8 @@ def clientsPage : Handler := fun ctx r => withAdministratorPage ctx r fun _ _ =>
   let clients ← ctx.store.listClients
   let rows ← clients.toList.mapM fun c => do
     let st := (← ctx.store.clientSettings c.id).getD {}
-    let source := if ← Oidc.isDeclared ctx.store ctx.config c.id then "configuration" else "by hand"
+    let source :=
+      if ← Oidc.isDeclared ctx.store ctx.config c.id then "configuration" else "by hand"
     return row [s!"<a href=\"/admin/clients/{escape c.id}\">{escape c.id}</a>", escape c.name,
       clientKind c, escape st.idTokenAlg, st.minAcr.shortName, requiredGroupsText st,
       listText c.scopes " ", listText c.redirectUris "\n", listText st.postLogoutRedirectUris "\n",

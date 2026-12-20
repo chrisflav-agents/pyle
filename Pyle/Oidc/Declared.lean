@@ -200,7 +200,8 @@ def registeredClients (c : SQLite) : IO (List Registered) := do
     s!"SELECT {clientColumns}, id_token_alg, post_logout_redirect_uris, min_acr, \
       required_groups, declared FROM clients ORDER BY id" #[] fun st => do
       return { client := ← readClient st,
-               settings := { idTokenAlg := ← colText st 6, postLogoutRedirectUris := ← colList st 7,
+               settings := { idTokenAlg := ← colText st 6,
+                             postLogoutRedirectUris := ← colList st 7,
                              minAcr := (Acr.ofIdentifier? (← colText st 8)).getD .mfa,
                              requiredGroups := ← colList st 9 },
                declared := (← colInt st 10) == 1 : Registered }
