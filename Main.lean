@@ -323,8 +323,8 @@ def clientRemove (path : System.FilePath) (id : String) : IO UInt32 := do
 /-- `pyle client hash-secret`: the `secretHash` of the secret on the standard
 input (`Oidc.secretHashHex`), with the white space around it removed as it
 is from a `secretFile`, and refused if shorter than `Oidc.minSecretLength`.
-The secret is read rather than taken as an argument, which would leave it in the shell's history and the process
-list. -/
+The secret is read rather than taken as an argument, which would leave it in
+the shell's history and the process list. -/
 def clientHashSecret : IO UInt32 := do
   let secret := (← (← IO.getStdin).readToEnd).trimAscii.toString
   if secret.isEmpty then
