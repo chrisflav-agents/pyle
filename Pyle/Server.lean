@@ -7,6 +7,7 @@ import Pyle.Sys
 import Pyle.Oidc.Routes
 import Pyle.RootKey
 import Pyle.Admin.Routes
+import Pyle.Oidc.Declared
 
 /-!
 # The server
@@ -248,9 +249,18 @@ def purge (ctx : Ctx) : IO Unit := do
   discard <| ctx.store.purgeCodes now
   discard <| ctx.store.purgeForwardAuthCodes now
 
+/-- Make the clients in the database match those the configuration
+declares (`Oidc.reconcileClients`), printing what changed.  A secret file
+that cannot be read, or a database that cannot be written, stops the start:
+serving with clients other than the configured ones would be worse. -/
+def reconcileClients (ctx : Ctx) : IO Unit := do
+  let records ← Oidc.reconcileClients ctx.store ctx.config (← ctx.clock)
+  for r in records do IO.println s!"pyle: {r.detail}"
+
 /-- Serve until the process is stopped. -/
 def run (config : Config) : IO Unit := do
   let ctx ← openCtx config
+  reconcileClients ctx
   let (port, _) ← serve ctx
   IO.println s!"pyle: listening on {config.host}:{port} as {config.issuer}"
   (← IO.getStdout).flush

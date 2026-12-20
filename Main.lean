@@ -3,9 +3,10 @@ import Pyle
 /-!
 # The `pyle` command
 
-The server and its administration commands.  Every command but `version`
-reads the configuration file named by `--config`, or `$PYLE_CONFIG`, or
-`pyle.json` in the current directory (`Pyle.Config` describes it).
+The server and its administration commands.  Every command but `version` and
+`client hash-secret` reads the configuration file named by `--config`, or
+`$PYLE_CONFIG`, or `pyle.json` in the current directory (`Pyle.Config`
+describes it).
 
 * `pyle init` creates the root key (mode 0600) and the database.
 * `pyle serve` answers HTTP until it is stopped.
@@ -64,7 +65,11 @@ reads the configuration file named by `--config`, or `$PYLE_CONFIG`, or
   admitted.
 * `pyle client update <id> --require-group <g>… | --no-require-group` sets or
   clears the groups a client requires, keeping its secret and everything else.
-* `pyle client list` and `pyle client remove <id>`.
+* `pyle client list` and `pyle client remove <id>`.  The list says which
+  clients are declared in the configuration's `clients`; those are changed
+  there only, and `client add`, `update` and `remove` refuse them.
+* `pyle client hash-secret` reads a secret on its standard input and prints
+  its SHA-256 in hexadecimal, the `secretHash` of a declared client.
 * `pyle keys rotate [es256|rs256|biscuit]` promotes the waiting next key of
   each named use (all three by default) and announces a fresh one.
 * `pyle keys list` lists the signing keys and their states.
@@ -101,6 +106,7 @@ def usage : String :=
   "                                    admit only members of one of the groups, or everyone\n" ++
   "  client list                       list the clients\n" ++
   "  client remove <id>                remove a client and its tokens\n" ++
+  "  client hash-secret                print the secretHash of the secret on stdin\n" ++
   "  keys rotate [es256|rs256|biscuit] promote the next signing key, announce a new one\n" ++
   "  keys list                         list the signing keys\n" ++
   "  root-key rotate                   replace the root key, re-sealing everything under it\n" ++
@@ -222,6 +228,15 @@ def userList (path : System.FilePath) : IO UInt32 := do
       {u.email.getD "-"}\tdisplay name: {u.displayName.getD "-"}{state}"
   return 0
 
+/-- Whether a client is declared in the configuration, saying so on the
+standard error if it is: what `client add`, `update` and `remove` check first,
+since the next start would undo whatever they changed. -/
+def refuseDeclared (config : Config) (store : Store.Store) (id : String) : IO Bool := do
+  if ← Oidc.isDeclared store config id then
+    IO.eprintln s!"pyle: {Oidc.declaredMessage id}"
+    return true
+  return false
+
 /-- `pyle client add`. -/
 def clientAdd (path : System.FilePath) (id : String)
     (redirects scopes names postLogout : List String) (isPublic rs256 : Bool)
@@ -233,7 +248,9 @@ def clientAdd (path : System.FilePath) (id : String)
       | none =>
         IO.eprintln s!"pyle: '{m}' is not a level (mfa, phr or phrh)"
         return 2
-  let store ← openStore path
+  let config ← Config.load path
+  let store ← Store.Store.openAt config.database (← Http.systemClock)
+  if ← refuseDeclared config store id then return 1
   let settings : Store.ClientSettings :=
     { idTokenAlg := if rs256 then "RS256" else "ES256", postLogoutRedirectUris := postLogout,
       minAcr, requiredGroups }
@@ -258,7 +275,9 @@ def clientUpdate (path : System.FilePath) (id : String) (groups : List String) (
   if clear == !groups.isEmpty then
     IO.eprintln "pyle: client update takes either --require-group <g>... or --no-require-group"
     return 2
-  let store ← openStore path
+  let config ← Config.load path
+  let store ← Store.Store.openAt config.database (← Http.systemClock)
+  if ← refuseDeclared config store id then return 1
   let some before ← store.clientSettings id
     | IO.eprintln s!"pyle: there is no client {id}"
       return 1
@@ -281,18 +300,39 @@ def clientList (path : System.FilePath) : IO UInt32 := do
   for c in ← store.listClients do
     let settings := (← store.clientSettings c.id).getD {}
     let kind := if c.secretHash.isSome then "confidential" else "public"
+    let declared := if ← store.clientDeclared c.id then "yes" else "no"
     IO.println s!"{c.id}\t{kind}\t{settings.idTokenAlg}\tmin-acr: {settings.minAcr.shortName}\t\
       requires: {requiredGroupsText settings.requiredGroups}\t\
-      scopes: {" ".intercalate c.scopes}\tredirects: {" ".intercalate c.redirectUris}"
+      scopes: {" ".intercalate c.scopes}\tredirects: {" ".intercalate c.redirectUris}\t\
+      declared: {declared}"
   return 0
 
 /-- `pyle client remove`. -/
 def clientRemove (path : System.FilePath) (id : String) : IO UInt32 := do
-  if ← (← openStore path).removeClient id then
+  let config ← Config.load path
+  let store ← Store.Store.openAt config.database (← Http.systemClock)
+  if ← refuseDeclared config store id then return 1
+  if ← store.removeClient id then
     IO.println s!"pyle: removed {id} and its codes and tokens"
     return 0
   IO.eprintln s!"pyle: there is no client {id}"
   return 1
+
+/-- `pyle client hash-secret`: the `secretHash` of the secret on the standard
+input (`Oidc.secretHashHex`), with the white space around it removed as it
+is from a `secretFile`.  The secret is read rather than taken as an
+argument, which would leave it in the shell's history and the process
+list. -/
+def clientHashSecret : IO UInt32 := do
+  let secret := (← (← IO.getStdin).readToEnd).trimAscii.toString
+  if secret.isEmpty then
+    IO.eprintln "pyle: give the secret on the standard input"
+    return 2
+  if secret.length < Oidc.minSecretLength then
+    IO.eprintln s!"pyle: note: the secret has fewer than {Oidc.minSecretLength} characters; \
+      a declared secretFile would refuse it"
+  IO.println (Oidc.secretHashHex secret)
+  return 0
 
 /-- `pyle keys rotate`. -/
 def keysRotate (path : System.FilePath) (names : List String) : IO UInt32 := do
@@ -571,6 +611,7 @@ def main (args : List String) : IO UInt32 := do
       clientUpdate (← configPath configs) id requiredGroups noRequiredGroup
     | ["client", "list"] => clientList (← configPath configs)
     | ["client", "remove", id] => clientRemove (← configPath configs) id
+    | ["client", "hash-secret"] => clientHashSecret
     | "keys" :: "rotate" :: uses => keysRotate (← configPath configs) uses
     | ["keys", "list"] => keysList (← configPath configs)
     | _ =>
