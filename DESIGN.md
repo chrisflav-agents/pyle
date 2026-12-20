@@ -370,7 +370,30 @@ with it.
 ID tokens are JWTs, since that is what every OIDC client library expects.  Which
 algorithm they are signed with is an open question (§12).
 
-**Levels.**  Each client has a minimum level (`pyle client add --min-acr`,
+**Clients from the configuration.**  A client is registered by hand (`pyle
+client add`, the administration pages) or declared in the configuration's
+`clients`.  Declared clients are the deployment's record of which clients
+exist and what they may do, kept with the rest of the host's configuration;
+at every start `Oidc.reconcileClients` makes the database match them in one
+`BEGIN IMMEDIATE` transaction — registering what is missing, changing what
+differs, leaving what matches — and audits each change from `config`.  The
+comparison is what makes a start idempotent: nothing differs, nothing is
+written or recorded.  The configuration holds no secret: a confidential
+client's secret is a file read at start (a sops secret on the host), or only
+its SHA-256 — the very value the database stores, so a hash-only declaration
+needs nothing pyle does not already keep.  A secret file is compared by its
+hash with what is stored, so new content is a new secret at the next start,
+recorded as `secret replaced` and never shown.  Secret files are all read
+before the transaction begins, and any failure — an unreadable file, a
+secret under 32 characters — stops the start with nothing changed.  A
+declared client is marked so in the database (migration 11) and is read-only
+to the CLI and the administration endpoints, which also refuse an id the
+configuration declares but no start has registered yet: whatever they changed
+the next start would undo.  Clients registered by hand are left alone unless
+`exclusiveClients` asks for the configuration to be the only source, when
+reconciling removes them with their codes and tokens.
+
+ (`pyle client add --min-acr`,
 `mfa` unless set), and a request may ask for more with `acr_values` — a list
 in order of preference, of which pyle reads the four identifiers, the bare
 `mfa` of earlier versions, and REFEDS MFA 2.0's
@@ -691,7 +714,7 @@ SQLite, one file, through `leansqlite`, which bundles the amalgamation.  (The
 | `recovery_codes` | user, HMAC, spent-at |
 | `sessions` | id hash, user, amr, auth_time, created, last seen, client hints |
 | `challenges` | challenge, purpose, user, expiry, for a registration the kind asked for and for an invitation's the user handle given — deleted on first use |
-| `clients` | OIDC clients: id, secret hash, redirect URIs, allowed scopes, minimum level, the groups it requires (none: everyone) |
+| `clients` | OIDC clients: id, secret hash, redirect URIs, allowed scopes, minimum level, the groups it requires (none: everyone), whether the configuration declares it |
 | `codes`, `refresh_tokens` | hashes only, with the binding fields of §5.1 |
 | `keys` | encrypted signing keys, state (next/current/previous) |
 | `root_key` | one row: the fingerprint of the root key the database is sealed under, never the key (§6.4) |
@@ -903,7 +926,8 @@ Pyle/
   WebAuthn/    AuthenticatorData, ClientData, Assertion, Registration, Attestation
   Factor/      Totp, RecoveryCode, Password
   Session/     Session, Acr (the levels), Policy (Authentication), StepUp
-  Oidc/        Authorize, Token, Discovery, Jwks, Jwt, DeviceGrant
+  Oidc/        Authorize, Token, Discovery, Jwks, Jwt, DeviceGrant, Rules (what a client
+               may be registered with), Declared (clients declared in the configuration)
   Token/       Biscuit issuing, third-party attestation for kleis
   ForwardAuth.lean
   Store/       SQLite schema, migrations
