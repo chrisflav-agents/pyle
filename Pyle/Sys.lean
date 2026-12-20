@@ -2,9 +2,9 @@
 # Operating-system calls
 
 The declarations backed by `ffi/PyleSys.c`: creating a private file without a
-window in which it is readable by others, the process's `umask`, and
-replacing a file durably, for `pyle root-key rotate`.  See the C file for why
-`IO.FS` is not enough here.
+window in which it is readable by others, the process's `umask`, a file's
+permission bits, and replacing a file durably, for `pyle root-key rotate`.
+See the C file for why `IO.FS` is not enough here.
 -/
 
 namespace Pyle
@@ -42,6 +42,11 @@ never through a symbolic link): the descriptor that holds it, or — when
 descriptors exclude each other even within one process. -/
 @[extern "pyle_sys_lock"]
 opaque lockRaw (path : @& String) (wait : Bool) : IO UInt32
+
+/-- The permission bits of the file `path` names, following symbolic links
+(`stat`), as `0o640` say. -/
+@[extern "pyle_sys_file_mode"]
+opaque fileMode (path : @& String) : IO UInt32
 
 /-- Release a lock `lockRaw` took. -/
 @[extern "pyle_sys_unlock"]

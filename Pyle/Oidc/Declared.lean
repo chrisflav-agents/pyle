@@ -1,5 +1,6 @@
 import Pyle.Oidc.Client
 import Pyle.Audit
+import Pyle.Sys
 
 /-!
 # Clients declared in the configuration
@@ -12,6 +13,11 @@ Connect clients exist and what each is registered with.  When pyle starts,
 * a declared client that differs is changed to match — name, kind, secret,
   ID-token algorithm, redirect and post-logout URIs, scopes, minimum level
   and required groups — keeping its grants, as `pyle client update` does;
+* a declared client whose authentication changes — made public, or given a
+  different secret (a `secretFile` with new content, another `secretHash`) —
+  also loses its authorization codes, refresh tokens and device codes
+  (`revokeGrantsIn`), so that nothing issued to whoever held the old secret
+  can be redeemed without it;
 * a declared client that matches is left alone, so that a start changes
   nothing and records nothing when the configuration has not changed;
 * a client that is not declared stays, and is marked undeclared if it was
@@ -26,6 +32,10 @@ written by sops on the host) holding the secret itself, or its SHA-256
 (`secretHash`), which is what the database stores.  The file is read at
 start and compared by its hash with what is stored, so changing its content
 rotates the secret on the next start.
+
+Before reconciling, the start warns (`startWarnings`) about a client that
+was declared and no longer is, which stays registered and usable, and about
+a `secretFile` that its group or everyone may read.
 
 A declared client is read-only elsewhere: `pyle client add`, `update` and
 `remove` and the administration endpoints refuse it (`declaredMessage`),
@@ -146,6 +156,16 @@ def differences (r : Registered) (w : Wanted) : List String :=
       {showList st.requiredGroups " "}"] else []) ++
   (if r.declared then [] else ["now declared in the configuration"])
 
+/-- Whether making `r` match `w` takes away the authentication its codes and
+tokens were issued under: a confidential client made public, or given another
+secret.  A public client made confidential gains one, which takes nothing
+away. -/
+def authenticationReplaced (r : Registered) (w : Wanted) : Bool :=
+  match r.client.secretHash, w.secretHash with
+  | some a, some b => a != b
+  | some _, none => true
+  | none, _ => false
+
 /-- One change reconciling makes. -/
 inductive Change where
   /-- Register a declared client that is missing. -/
@@ -153,14 +173,17 @@ inductive Change where
   /-- Change a registered client to match its declaration; what differs, in
   the audit log's words. -/
   | update (w : Wanted) (what : List String)
+  /-- Delete a client's authorization codes, refresh tokens and device codes,
+  after its authentication changed (`authenticationReplaced`). -/
+  | revokeGrants (id : String)
   /-- Mark a client no longer declared, leaving it otherwise as it is. -/
   | undeclare (id : String)
   /-- Remove a client the configuration does not declare (`exclusiveClients`). -/
   | remove (id : String)
 
 /-- The changes that make `registered` match `wanted`, in the order of the
-registered clients and then of the declarations: none when they already
-match. -/
+registered clients and then of the declarations, a client's `revokeGrants`
+right after its `update`: none when they already match. -/
 def plan (registered : List Registered) (wanted : List Wanted) (exclusive : Bool) :
     List Change :=
   let declaredIds := wanted.map (·.decl.id)
@@ -169,22 +192,40 @@ def plan (registered : List Registered) (wanted : List Wanted) (exclusive : Bool
     else if exclusive then some (Change.remove r.client.id)
     else if r.declared then some (Change.undeclare r.client.id)
     else none
-  let ours := wanted.filterMap fun w =>
+  let ours := wanted.flatMap fun w =>
     match registered.find? (·.client.id == w.decl.id) with
-    | none => some (Change.create w)
+    | none => [Change.create w]
     | some r =>
       let what := differences r w
-      if what.isEmpty then none else some (Change.update w what)
+      if what.isEmpty then []
+      else if authenticationReplaced r w then
+        [Change.update w what, Change.revokeGrants w.decl.id]
+      else [Change.update w what]
   others ++ ours
 
-/-- The audit record for a change. -/
-def Change.record : Change → Audit.Record
+/-- What `revokeGrantsIn` removed. -/
+structure Revoked where
+  /-- Refresh-token families revoked. -/
+  families : Nat
+  /-- Authorization codes deleted. -/
+  codes : Nat
+  /-- Device codes deleted, pending or approved. -/
+  deviceCodes : Nat
+  deriving Repr, DecidableEq
+
+/-- The audit record for a change; `revoked`, what a `revokeGrants` removed. -/
+def Change.record (revoked : Revoked := ⟨0, 0, 0⟩) : Change → Audit.Record
   | .create w =>
     { event := .clientAdded, outcome := .success, clientAddress := "config",
       detail := s!"client {w.decl.id}: registered from the configuration, {w.summary}" }
   | .update w what =>
     { event := .clientChanged, outcome := .success, clientAddress := "config",
       detail := s!"client {w.decl.id}: from the configuration: {"; ".intercalate what}" }
+  | .revokeGrants id =>
+    { event := .clientChanged, outcome := .success, clientAddress := "config",
+      detail := s!"client {id}: its authentication changed, so {revoked.codes} authorization \
+        codes, {revoked.families} refresh-token families and {revoked.deviceCodes} device codes \
+        issued under the old one are revoked" }
   | .undeclare id =>
     { event := .clientChanged, outcome := .success, clientAddress := "config",
       detail := s!"client {id}: no longer declared in the configuration; it stays, and may \
@@ -207,8 +248,25 @@ def registeredClients (c : SQLite) : IO (List Registered) := do
                declared := (← colInt st 10) == 1 : Registered }
   return rows.toList
 
-/-- Make one change on the connection. -/
-def Change.apply (c : SQLite) (now : Nat) : Change → IO Unit
+/-- Delete everything issued to a client that its authentication was needed
+to redeem: its authorization codes, its device codes (pending or approved),
+and its refresh tokens, whose families are recorded in `revoked_families` so
+that nothing is added to them again.  On the connection, in the caller's
+transaction. -/
+def revokeGrantsIn (c : SQLite) (id : String) (now : Nat) : IO Revoked := do
+  let families ← query c "SELECT DISTINCT family FROM refresh_tokens WHERE client_id = ?" #[id]
+    (colBlob · 0)
+  for f in families do
+    discard <| exec c
+      "INSERT OR IGNORE INTO revoked_families (family, revoked) VALUES (?, ?)" #[f, now]
+    discard <| exec c "DELETE FROM refresh_tokens WHERE family = ?" #[f]
+  let codes ← exec c "DELETE FROM codes WHERE client_id = ?" #[id]
+  let deviceCodes ← exec c "DELETE FROM device_codes WHERE client_id = ?" #[id]
+  return { families := families.size, codes, deviceCodes }
+
+/-- Make one change on the connection; its audit record. -/
+def Change.apply (c : SQLite) (now : Nat) (ch : Change) : IO Audit.Record := do
+  match ch with
   | .create w => do
     let st := w.settings
     discard <| exec c
@@ -227,8 +285,10 @@ def Change.apply (c : SQLite) (now : Nat) : Change → IO Unit
       #[w.decl.name, Value.opt w.secretHash, encodeList w.decl.redirectUris,
         encodeList w.decl.scopes, st.idTokenAlg, encodeList st.postLogoutRedirectUris,
         st.minAcr.identifier, encodeList st.requiredGroups, w.decl.id]
+  | .revokeGrants id => return ch.record (← revokeGrantsIn c id now)
   | .undeclare id => discard <| exec c "UPDATE clients SET declared = 0 WHERE id = ?" #[id]
   | .remove id => discard <| exec c "DELETE FROM clients WHERE id = ?" #[id]
+  return ch.record
 
 /-- Make the clients in the database match the configuration's `clients`
 and `exclusiveClients`, as the module documentation describes: every secret
@@ -241,10 +301,43 @@ def reconcileClients (store : Store) (config : Config) (now : Nat) :
     return { decl := d, secretHash := ← declaredSecretHash d : Wanted }
   store.atomically fun c => do
     let changes := plan (← registeredClients c) wanted config.exclusiveClients
-    for ch in changes do
-      ch.apply c now
-      discard <| Audit.appendIn c now ch.record
-    return changes.map (·.record)
+    changes.mapM fun ch => do
+      let r ← ch.apply c now
+      discard <| Audit.appendIn c now r
+      return r
+
+/-- Whether a file's permission bits let its group or everyone read it. -/
+def readableByOthers (mode : UInt32) : Bool := mode &&& 0o044 != 0
+
+/-- The warnings for clients `registered` that an earlier start declared and
+`config` no longer does: they stay registered and usable, unless
+`exclusiveClients` removes them. -/
+def undeclaredWarnings (registered : List Registered) (config : Config) : List String :=
+  if config.exclusiveClients then [] else
+  registered.filterMap fun r =>
+    if r.declared && !config.clients.any (·.id == r.client.id) then
+      some s!"the client '{r.client.id}' is no longer declared in the configuration, but stays \
+        registered and can still sign people in; remove it with `pyle client remove \
+        {r.client.id}`, or set exclusiveClients"
+    else none
+
+/-- What to warn about when pyle starts, before `reconcileClients`: clients
+taken out of the configuration that stay (`undeclaredWarnings`), and each
+`secretFile` its group or everyone may read.  A secret file that cannot be
+examined is left to `reconcileClients`, which stops the start. -/
+def startWarnings (store : Store) (config : Config) : IO (List String) := do
+  let gone := undeclaredWarnings (← store.run registeredClients) config
+  let files ← config.clients.filterMapM fun d => do
+    match d.secret with
+    | .file path =>
+      let mode ← try pure (some (← Sys.fileMode path.toString)) catch _ => pure none
+      return mode.bind fun m =>
+        if readableByOthers m then
+          some s!"the secretFile of the client '{d.id}' ({path}) is readable by its group or \
+            by everyone (mode {String.mk (Nat.toDigits 8 m.toNat)}); make it 0600 or 0400"
+        else none
+    | _ => return none
+  return gone ++ files
 
 /-- Whether a client may not be changed by hand: it is declared in the
 configuration, or marked declared in the database by an earlier start. -/
