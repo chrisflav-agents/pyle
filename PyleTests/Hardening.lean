@@ -770,6 +770,30 @@ def reRegisterTests : IO Unit := withCtx fun ctx _ => do
     check s!"{uri} is not a redirect URI" !(Oidc.validRedirectUri uri)
   check "a private-use scheme still is" (Oidc.validRedirectUri "com.example.app:/callback")
 
+/-- Files holding secrets are made private at start; decoy hashes are
+capped; a failed request is logged by its route, not its path. -/
+def startHardeningTests : IO Unit := IO.FS.withTempDir fun dir => do
+  group "hardening: secret files, decoy hashes, logged paths"
+  let key := dir / "root.key"
+  IO.FS.writeFile key "x"
+  let readable : IO.AccessRight := { read := true }
+  let rw : IO.AccessRight := { read := true, write := true }
+  IO.setAccessRights key { user := rw, group := readable, other := readable }
+  check "a root key readable by others is restricted" (← Server.tightenFileMode key)
+  checkEq "to its owner" ((← Sys.fileMode key.toString) &&& 0o777) 0o600
+  check "and left alone once it is" !(← Server.tightenFileMode key)
+  check "a missing file is no matter" !(← Server.tightenFileMode (dir / "none"))
+  Policy.decoysRunning.set Policy.maxDecoyHashes
+  let t0 ← IO.monoMsNow
+  Policy.decoyVerify "guess"
+  check "past the cap, a decoy hash is skipped" ((← IO.monoMsNow) - t0 < 50)
+  checkEq "and leaves the count" (← Policy.decoysRunning.get) Policy.maxDecoyHashes
+  Policy.decoysRunning.set 0
+  Policy.decoyVerify "guess"
+  checkEq "under it, one runs and is counted out again" (← Policy.decoysRunning.get) 0
+  checkEq "a route is logged by its pattern"
+    (showPattern [.lit "invite", .param "token", .lit "finish"]) "/invite/<token>/finish"
+
 /-- Every test of this module. -/
 def hardeningTests : IO Unit := do
   rotationTests
@@ -781,5 +805,6 @@ def hardeningTests : IO Unit := do
   disableTests
   userRemoveTests
   reRegisterTests
+  startHardeningTests
 
 end PyleTests

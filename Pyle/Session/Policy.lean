@@ -641,6 +641,23 @@ takes as long as a real check (§7). -/
 def decoyPasswordHash : String :=
   "$argon2id$v=19$m=65536,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$" ++ String.ofList (List.replicate 43 'A')
 
+/-- How many decoy hashes (`decoyVerify`) may run at once. -/
+def maxDecoyHashes : Nat := 4
+
+/-- How many decoy hashes are running. -/
+initialize decoysRunning : IO.Ref Nat ← IO.mkRef 0
+
+/-- Hash a password against `decoyPasswordHash`, so that a name without a
+password takes about as long as one with — unless `maxDecoyHashes` are
+running already: each costs an Argon2id's memory and time, and names that
+do not exist cost the one asking nothing to make up. -/
+def decoyVerify (password : String) : IO Unit := do
+  let admitted ← decoysRunning.modifyGet fun n =>
+    if n < maxDecoyHashes then (true, n + 1) else (false, n)
+  unless admitted do return
+  try discard <| Factor.Password.verify decoyPasswordHash password
+  finally decoysRunning.modify (· - 1)
+
 /-- Check a password for a user, if passwords are enabled and they have
 one.  Without one, the password is still hashed (against
 `decoyPasswordHash`), so the time taken does not say which accounts have a
@@ -651,8 +668,8 @@ def checkPassword (ctx : Ctx) (user : Option UserId) (password : String) :
   let phc ← match user with
     | some u => ctx.store.findPassword u
     | none => pure none
-  let some u := user | discard <| Factor.Password.verify decoyPasswordHash password; return none
-  let some phc := phc | discard <| Factor.Password.verify decoyPasswordHash password; return none
+  let some u := user | decoyVerify password; return none
+  let some phc := phc | decoyVerify password; return none
   if ← Factor.Password.verify phc password then
     return some ⟨u, .password, false, false, "password"⟩
   return none

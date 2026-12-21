@@ -97,6 +97,11 @@ def invitationOf (ctx : Ctx) (r : Req) : IO (Option (SecretHash × Invitation)) 
   let some h := tokenHashOf r | return none
   return (← ctx.store.findInvitation h (← ctx.clock)).map (h, ·)
 
+/-- The `kind` a challenge for the invitation with token hash `h` is
+recorded with, so that it is accepted only for that invitation. -/
+def invitationKind (h : SecretHash) : String :=
+  "invitation:" ++ LeanBiscuit.Bytes.toHex h.bytes
+
 /-- `404` for an invitation that does not exist or has expired. -/
 def noInvitation : Reply :=
   Reply.error .notFound "not_found" "this invitation does not exist or has expired"
@@ -105,16 +110,18 @@ def noInvitation : Reply :=
 first passkey.  Counted against the rate limiter, since it tests a token. -/
 def beginInvitation : Handler := fun ctx r =>
   limited ctx r .invitationUsed none fun lim attempt => do
-    let some (_, inv) ← invitationOf ctx r | return noInvitation
+    let some (h, inv) ← invitationOf ctx r | return noInvitation
     lim.succeed attempt
     let handle ← Crypto.randomBytes 32
-    let ch ← match ← newChallenge ctx r .register none (userHandle := some handle) with
+    let ch ← match ← newChallenge ctx r .register none (kind := invitationKind h)
+        (userHandle := some handle) with
       | .ok ch => pure ch
       | .error rep => return rep
     return .json (creationOptions ctx ch handle inv.userName [] "required" "required")
 
 /-- `POST /invite/<token>/finish`: register the passkey, creating the account
-and consuming the invitation. -/
+and consuming the invitation.  The challenge must be one `begin` issued for
+this invitation. -/
 def finishInvitation : Handler := fun ctx r => do
   let j ← match jsonBody r with
     | .ok j => pure j
@@ -134,6 +141,7 @@ def finishInvitation : Handler := fun ctx r => do
     -- A challenge issued for an existing account's registration is not one
     -- for an invitation.
     if ch.user.isSome then return ← refuse "challenge issued to an account"
+    if ch.kind != invitationKind h then return ← refuse "challenge issued for another invitation"
     match ← verifyNewCredential ctx challenge reg (requireUserVerification := true) with
     | .error why => refuse why
     | .ok c =>

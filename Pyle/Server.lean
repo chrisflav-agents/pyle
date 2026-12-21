@@ -150,6 +150,34 @@ def createRootKey (path : System.FilePath) : IO Unit := RootKey.create path
 (`umask 077`): the database and the journal files SQLite creates beside it. -/
 def restrictFileModes : IO Unit := discard <| Sys.umask 0o077
 
+/-- The owner's permissions of a file mode, and nobody else's. -/
+def ownerOnly (mode : UInt32) : IO.FileRight :=
+  { user := { read := mode &&& 0o400 != 0, write := mode &&& 0o200 != 0,
+              execution := mode &&& 0o100 != 0 } }
+
+/-- If the file at `path` exists and its group or others may do anything
+with it, take that away, leaving the owner's permissions.  Whether it
+changed anything. -/
+def tightenFileMode (path : System.FilePath) : IO Bool := do
+  unless ← path.pathExists do return false
+  let mode ← Sys.fileMode path.toString
+  if mode &&& 0o077 == 0 then return false
+  IO.setAccessRights path (ownerOnly mode)
+  return true
+
+/-- Make the files holding secrets that exist already — the root key, the
+database and its journal files — private to their owner, as `pyle init` and
+`restrictFileModes` make new ones; one created by hand or copied may not
+be. -/
+def tightenSecretFiles (config : Config) : IO Unit := do
+  let db := config.database.toString
+  for p in [config.rootKeyFile, config.database, ⟨db ++ "-wal"⟩, ⟨db ++ "-shm"⟩,
+      ⟨db ++ "-journal"⟩] do
+    try
+      if ← tightenFileMode p then
+        IO.eprintln s!"pyle: {p} was readable by others; it is now its owner's alone"
+    catch e => IO.eprintln s!"pyle: could not restrict {p}: {e}"
+
 /-- Read a root key file, checking its length (`RootKey.load`). -/
 def loadRootKey (path : System.FilePath) : IO ByteArray := RootKey.load path
 
@@ -158,6 +186,7 @@ def loadRootKey (path : System.FilePath) : IO ByteArray := RootKey.load path
 nothing to open, and no database is created. -/
 def openCtx (config : Config) (clock : IO Nat := systemClock) : IO Ctx := do
   restrictFileModes
+  tightenSecretFiles config
   unless (← config.rootKeyFile.pathExists) ||
       !(← RootKey.pendingFiles config.rootKeyFile).isEmpty do
     discard <| RootKey.load config.rootKeyFile

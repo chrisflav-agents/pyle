@@ -63,6 +63,9 @@ inductive Event where
   /-- An authenticator app's stored secret did not open under the root key,
   and the app was left out of a code check. -/
   | totpSecretUnreadable
+  /-- An assertion whose signature counter did not increase: the credential
+  may have been cloned, and its owner should look at it. -/
+  | credentialPossiblyCloned
   /-- An account created. -/
   | userAdded
   /-- An account disabled or re-enabled. -/
@@ -112,6 +115,7 @@ def Event.toString : Event → String
   | .recoveryCode => "recovery-code"
   | .totpLocked => "totp-locked"
   | .totpSecretUnreadable => "totp-secret-unreadable"
+  | .credentialPossiblyCloned => "credential-possibly-cloned"
   | .userAdded => "user-added"
   | .userChanged => "user-changed"
   | .tokenIssued => "token-issued"

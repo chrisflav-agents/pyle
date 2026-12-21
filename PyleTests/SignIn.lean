@@ -354,6 +354,8 @@ def passkeyTests : IO Unit := withCtx fun ctx clock => do
   let log ← Audit.entries ctx.store
   check "and audited as possibly cloned"
     (log.any fun e => e.event == "sign-in" && containsStr e.detail "cloned")
+  check "in an entry of its own that names the account"
+    (log.any fun e => e.event == "credential-possibly-cloned" && e.userName == some "alice")
   k.counter.set 100
   -- Bad bodies.
   let notJson ← Server.route ctx (Req.mk' .post "/signin/webauthn/finish"

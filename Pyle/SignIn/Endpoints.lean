@@ -231,6 +231,14 @@ def finishAssertion (purpose : ChallengePurpose) : Handler := fun ctx r => do
     match ← checkAssertion ctx purpose resp with
     | .error e =>
       Audit.log ctx r event .failure (factor := some credLabel) (detail := e.reason)
+      if let .failed .possiblyCloned := e then
+        -- An entry of its own, naming the account, so that it is not lost
+        -- among the failed sign-ins.
+        let owner ← match ← ctx.store.findCredential resp.credentialId with
+          | some cred => userName ctx cred.user
+          | none => pure none
+        Audit.log ctx r .credentialPossiblyCloned .refused (userName := owner)
+          (factor := some credLabel) (detail := "the signature counter did not increase")
       return authenticationFailed
     | .ok ca =>
       -- A phishing-resistant assertion stands alone, at its own level;
