@@ -74,12 +74,14 @@ all ones pyle knows (`scopesSupported`). -/
 def clientProblem (name : String) (redirectUris postLogout scopes : List String) :
     Option String :=
   if name.length > maxClientNameLength then
-    some s!"a client's name has at most {maxClientNameLength} characters"
+    some s!"a client's name has at most {maxClientNameLength} characters (this one has \
+      {name.length})"
   else if !name.all Text.printable then
     some "a client's name has no control or formatting characters"
   else if redirectUris.isEmpty then some "a client needs at least one redirect URI"
   else if redirectUris.length > maxRedirectUris || postLogout.length > maxRedirectUris then
-    some s!"a client has at most {maxRedirectUris} redirect URIs and as many post-logout URIs"
+    some s!"a client has at most {maxRedirectUris} redirect URIs and as many post-logout URIs \
+      (this one has {redirectUris.length} and {postLogout.length})"
   else match (redirectUris ++ postLogout).find? (!validRedirectUri ·) with
   | some u => some s!"'{Text.clean 80 u}' is not an acceptable redirect URI (absolute, at most \
       {maxRedirectUriLength} characters, no fragment, http only for the loopback)"

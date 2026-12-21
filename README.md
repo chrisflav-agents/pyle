@@ -336,8 +336,13 @@ for; nothing is signed in), `401 sign_in_required`, `403 step_up_required`,
 must reach; without one, `mfa`.  Every endpoint that checks a factor is rate limited per client
 address and per account, and every attempt is in the audit log, a successful one with the level it
 reached.  At `/signin/codes`, where anyone may try any account, an attempt counts against the
-account per client address; the account's own count grows only when a factor after the first
-fails, and its delay is at most a minute.  A client
+account per client address, which back off to fifteen minutes.  Every failed attempt, whichever
+factor failed, also counts against the account from every address: after three, its code sign-in
+waits up to a minute after each one that is checked.  An attempt in that wait is not answered with
+`429` but fails like a wrong password (`401 authentication_failed`, the password still hashed, its
+result unused), and is not counted again; so the answer never says which factor was wrong, and one
+address cannot keep the owner out for more than a minute after its last checked attempt.  Many
+addresses together can keep an account's code sign-in failing; passkeys are not affected.  A client
 address (an IPv6 client's /64) may have at most twenty WebAuthn ceremonies
 begun and not finished at once, its network (an IPv6 /48, an IPv4 /24) two hundred (`429`),
 and the server ten thousand (`503`).  A passkey sign-in without a name stores nothing until it
@@ -916,6 +921,17 @@ fingerprint — after checking that the key opens what the database has sealed
 — and from then on every start refuses a key file that does not match.  So
 the first start after the upgrade must be with the right key file, which it
 will be unless the files were mixed up.
+
+Clients are held to tighter rules than before, when they are registered or
+changed and when pyle starts with clients declared in the configuration: a
+name of at most 128 characters with no control or formatting characters, and
+at most 16 redirect URIs and 16 post-logout URIs, each at most 512 characters.
+A declared client that breaks one of them stops pyle from starting, with an
+error that names the client and the rule (`the client 'wiki': a client's name
+has at most 128 characters (this one has 140)`); shorten it in the
+configuration before upgrading.  A client registered earlier with `pyle client`
+keeps working; a change to its name or addresses must bring them within the
+rules.
 
 ### Docker
 
