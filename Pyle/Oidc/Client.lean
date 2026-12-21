@@ -94,16 +94,16 @@ def revokeGrantsIn (c : SQLite) (id : String) (now : Nat) : IO Revoked := do
 `pyle client add` does, so that registering a client again gives it a new
 secret.  Replacing a client also revokes what was issued to it
 (`revokeGrantsIn`), since the new registration's authentication is not the
-old one's.  Returns the new secret for a confidential client — to be shown
+old one's: the replacement and the revocation are one transaction, so nothing
+issued before can be redeemed with the new registration, and a failure leaves
+the old one and its grants as they were.  Returns the new secret for a confidential client — to be shown
 once, as it is stored only as a hash — and `none` for a public one. -/
 def registerClient (store : Store) (id name : String) (redirectUris scopes : List String)
     (isPublic : Bool) (settings : ClientSettings) (now : Nat) : IO (Option String) := do
   let (client, secret) ← newClient id name redirectUris scopes isPublic settings now
   let settings := { settings with requiredGroups := settings.requiredGroups.eraseDups }
-  let replaced := (← store.findClient id).isSome
-  store.putClient client
-  discard <| store.setClientSettings id settings
-  if replaced then discard <| store.atomically fun c => revokeGrantsIn c id now
+  store.atomically fun c => do
+    if ← putClientIn c client settings then discard <| revokeGrantsIn c id now
   return secret
 
 /-- Register a client only if its id is not taken, checked as

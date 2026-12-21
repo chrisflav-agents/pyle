@@ -71,6 +71,26 @@ def Store.addClient (s : Store) (cl : Client) (cs : ClientSettings) : IO Bool :=
         cs.minAcr.identifier, encodeList cs.requiredGroups]
     return true
 
+/-- Register a client with its settings, or replace the one with the same id
+— its name, secret, redirect URIs, scopes and settings — keeping when it was
+created and whether it is declared.  On the connection, in the caller's
+transaction.  Whether a client was replaced. -/
+def putClientIn (c : SQLite) (cl : Client) (cs : ClientSettings) : IO Bool := do
+  let replaced := (← queryOne c "SELECT 1 FROM clients WHERE id = ?" #[cl.id] (colInt · 0)).isSome
+  discard <| exec c
+    "INSERT INTO clients (id, name, secret_hash, redirect_uris, scopes, created, id_token_alg, \
+      post_logout_redirect_uris, min_acr, required_groups) \
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+      ON CONFLICT (id) DO UPDATE SET name = excluded.name, secret_hash = excluded.secret_hash, \
+      redirect_uris = excluded.redirect_uris, scopes = excluded.scopes, \
+      id_token_alg = excluded.id_token_alg, \
+      post_logout_redirect_uris = excluded.post_logout_redirect_uris, \
+      min_acr = excluded.min_acr, required_groups = excluded.required_groups"
+    #[cl.id, cl.name, Value.opt cl.secretHash, encodeList cl.redirectUris,
+      encodeList cl.scopes, cl.created, cs.idTokenAlg, encodeList cs.postLogoutRedirectUris,
+      cs.minAcr.identifier, encodeList cs.requiredGroups]
+  return replaced
+
 /-- Change what can change about a client without registering it again — its
 name, redirect URIs, scopes, post-logout addresses and minimum level — in one
 statement.  Its id, secret, ID-token algorithm and the grants it holds stay as

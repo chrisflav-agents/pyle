@@ -295,10 +295,23 @@ def undeclaredWarnings (registered : List Registered) (config : Config) : List S
         {r.client.id}`, or set exclusiveClients"
     else none
 
+/-- A warning for each stored client with a redirect URI or post-logout
+address that `validRedirectUri` refuses, as one registered before the check
+was tightened may have: pyle still redirects to it until it is changed. -/
+def storedUriWarnings (store : Store) : IO (List String) := do
+  (← store.listClients).toList.filterMapM fun cl => do
+    let postLogout := ((← store.clientSettings cl.id).map (·.postLogoutRedirectUris)).getD []
+    match (cl.redirectUris ++ postLogout).filter (!validRedirectUri ·) with
+    | [] => return none
+    | bad => return some s!"the client '{cl.id}' has redirect URIs that would now be refused: \
+        {", ".intercalate bad}; change them"
+
 /-- What to warn about when pyle starts, before `reconcileClients`: clients
-taken out of the configuration that stay (`undeclaredWarnings`), and each
-`secretFile` its group or everyone may read.  A secret file that cannot be
-examined is left to `reconcileClients`, which stops the start. -/
+taken out of the configuration that stay (`undeclaredWarnings`), each
+`secretFile` its group or everyone may read, and stored clients with a
+redirect URI that would now be refused (`storedUriWarnings`).  A secret file
+that cannot be examined is left to `reconcileClients`, which stops the
+start. -/
 def startWarnings (store : Store) (config : Config) : IO (List String) := do
   let gone := undeclaredWarnings (← store.run registeredClients) config
   let files ← config.clients.filterMapM fun d => do
@@ -311,7 +324,7 @@ def startWarnings (store : Store) (config : Config) : IO (List String) := do
             by everyone (mode {String.ofList (Nat.toDigits 8 m.toNat)}); make it 0600 or 0400"
         else none
     | _ => return none
-  return gone ++ files
+  return gone ++ files ++ (← storedUriWarnings store)
 
 /-- Whether a client may not be changed by hand: it is declared in the
 configuration, or marked declared in the database by an earlier start. -/

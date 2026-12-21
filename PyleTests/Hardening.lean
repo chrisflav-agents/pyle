@@ -702,7 +702,9 @@ def rotationRaceTests : IO Unit := do
       ((← keyConsistent ctx.store path) && rot.newId != rot.oldId)
 
 /-- Registering a client again, as `pyle client add` does, revokes what was
-issued to it under its old registration. -/
+issued to it under its old registration — refresh tokens, pending
+authorization and device codes — in the same transaction as the replacement.
+A stored client with a redirect URI now refused is warned about at start. -/
 def reRegisterTests : IO Unit := withCtx fun ctx _ => do
   group "clients: registering again"
   let alice ← ctx.store.addUser "alice" ["admin"] 1
@@ -715,12 +717,53 @@ def reRegisterTests : IO Unit := withCtx fun ctx _ => do
     offSecret (client := "offline")
   let rt := (jsonStr t "refresh_token").getD ""
   check "a refresh token" (!rt.isEmpty)
+  -- An authorization code not yet exchanged, and a device code not yet approved.
+  let pendingCode ← obtainCode ctx s "offline" (scope := "openid offline_access")
+  check "a pending code" (!pendingCode.isEmpty)
+  let d ← postForm ctx "/device_authorization" [("scope", "openid")] (basic "offline" offSecret)
+  check "a pending device code" (jsonStr d "device_code").isSome
+  let count (table : String) : IO Nat := ctx.store.run fun c => do
+    return (← Store.queryOne c s!"SELECT COUNT(*) FROM {table} WHERE client_id = ?" #["offline"]
+      (Store.colNat · 0)).getD 0
+  let held : IO (List Nat) := do
+    return [← count "refresh_tokens", ← count "codes", ← count "device_codes"]
+  checkEq "the client holds a refresh token, a code and a device code" (← held) [1, 1, 1]
+  let before ← ctx.store.findClient "offline"
+  -- Replacing the client and revoking its grants are one transaction: when the
+  -- revocation fails, the old registration and every grant are left as they were.
+  ctx.store.run fun c => discard <| Store.exec c
+    "CREATE TEMP TRIGGER refuse_revoking BEFORE INSERT ON revoked_families \
+      BEGIN SELECT RAISE(ABORT, 'refused'); END"
+  check "registering again fails when the revocation does"
+    (← throws (registerClient ctx.store "offline" "Offline" [appRedirect]
+      ["openid", "offline_access"] true {} 2))
+  ctx.store.run fun c => discard <| Store.exec c "DROP TRIGGER refuse_revoking"
+  check "the old registration stays, secret and all"
+    ((← ctx.store.findClient "offline").map (·.secretHash.isSome) == some true &&
+      (← ctx.store.findClient "offline").map (·.secretHash.map (·.bytes.toList)) ==
+        before.map (·.secretHash.map (·.bytes.toList)))
+  checkEq "and so does every grant" (← held) [1, 1, 1]
   discard <| registerClient ctx.store "offline" "Offline" [appRedirect]
     ["openid", "offline_access"] true {} 2
   let r ← postForm ctx "/token" [("grant_type", "refresh_token"), ("refresh_token", rt),
     ("client_id", "offline")]
   checkEq "the old refresh token is refused once the client is public" (jsonStr r "error")
     (some "invalid_grant")
+  checkEq "the pending code and device code are gone with it" (← held) [0, 0, 0]
+  let r ← postForm ctx "/token" [("grant_type", "authorization_code"), ("code", pendingCode),
+    ("redirect_uri", appRedirect), ("code_verifier", pkce.1), ("client_id", "offline")]
+  checkEq "the pending code is refused" (jsonStr r "error") (some "invalid_grant")
+  -- A client stored before redirect URIs were checked as now is warned about at start.
+  checkEq "no stored client to warn about" (← storedUriWarnings ctx.store) []
+  ctx.store.putClient { id := "old", name := "Old", secretHash := none,
+    redirectUris := ["javascript:alert(1)", appRedirect], scopes := ["openid"], created := 1 }
+  discard <| ctx.store.setClientSettings "old" { postLogoutRedirectUris := ["data:text/html,x"] }
+  let ws ← storedUriWarnings ctx.store
+  check "a stored client with refused redirect URIs is warned about" (ws.length == 1 &&
+    ws.all fun w => containsStr w "'old'" && containsStr w "javascript:alert(1)" &&
+      containsStr w "data:text/html,x" && !containsStr w appRedirect)
+  check "among the warnings at start"
+    ((← startWarnings ctx.store ctx.config).any (containsStr · "'old'"))
   for uri in ["javascript:alert(1)", "JavaScript://x/%0aalert(1)", "data:text/html,x",
       "vbscript:x", "file:///etc/passwd", "blob:https://a.example/x"] do
     check s!"{uri} is not a redirect URI" !(Oidc.validRedirectUri uri)
