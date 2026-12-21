@@ -335,9 +335,14 @@ for; nothing is signed in), `401 sign_in_required`, `403 step_up_required`,
 `429 rate_limited` with `Retry-After`.  A sign-in's `acr` is the level it
 must reach; without one, `mfa`.  Every endpoint that checks a factor is rate limited per client
 address and per account, and every attempt is in the audit log, a successful one with the level it
-reached.  A client
+reached.  At `/signin/codes`, where anyone may try any account, an attempt counts against the
+account per client address; the account's own count grows only when a factor after the first
+fails, and its delay is at most a minute.  A client
 address (an IPv6 client's /64) may have at most twenty WebAuthn ceremonies
-begun and not finished at once (`429`), and the server ten thousand (`503`).
+begun and not finished at once, its network (an IPv6 /48, an IPv4 /24) two hundred (`429`),
+and the server ten thousand (`503`).  A passkey sign-in without a name stores nothing until it
+is answered: its challenge is HMAC'd and carries its expiry.  An IPv4 address written as
+IPv4-mapped IPv6 (`::ffff:192.0.2.1`) counts as the IPv4 address.
 
 ## Signing keys
 
@@ -630,6 +635,9 @@ level.  The client polls
 `slow_down` (which adds five seconds to the interval), `access_denied`,
 `expired_token`, or its tokens once; another client's poll changes nothing.
 Its refresh tokens are not tied to the browser session that approved them.
+A client address may have at most ten device authorizations pending, its
+network (an IPv6 /48, an IPv4 /24) a hundred (`429 slow_down`), and the server
+five thousand (`503`).
 
 ## kleis attestation
 

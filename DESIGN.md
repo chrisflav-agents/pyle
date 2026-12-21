@@ -689,7 +689,10 @@ family (`pyle sessions revoke --all`), and new authenticator apps.
   username.  Where a username is asked for, the response does not depend on
   whether it exists.
 - **Rate limits** per account and per client address, with exponential
-  back-off, on every endpoint that checks a factor.  Five failed TOTP codes
+  back-off, on every endpoint that checks a factor.  Where anyone may try
+  any account (signing in with codes), the account is counted per address,
+  and its own count grows only once a first factor has checked out, with a
+  shorter cap on its delay, so that nobody can keep the owner out.  Five failed TOTP codes
   lock TOTP for that account for fifteen minutes, however many authenticator
   apps it has; WebAuthn is not locked, since it cannot be guessed.
 - **CSRF.**  `SameSite=Lax`, plus an `Origin` check on every state-changing
