@@ -380,8 +380,7 @@ def signInWithCodes : Handler := fun ctx r => do
   unless Acr.mfa.satisfies want do return strongerRequired want
   limited ctx r .signIn (some name)
       (accountKeys := [Key.accountAt name r.clientAddress, Key.accountIn name r.clientAddress])
-      (accountCap := ctx.limiter.policy.maxDelay) (reserve := [Key.codes name])
-      fun lim attempt => do
+      (accountCap := ctx.limiter.policy.maxDelay) fun lim attempt => do
     let user ← ctx.store.findUserByName name
     let user := user.filter (!·.disabled)
     let some mark ← lim.tryMark (Key.codes name) (← ctx.clock) lim.policy.codesMaxDelay

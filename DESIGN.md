@@ -702,10 +702,15 @@ family (`pyle sessions revoke --all`), and new authenticator apps.
   password per minute at most; passkeys are not affected.  Five failed TOTP codes
   lock TOTP for that account for fifteen minutes, however many authenticator
   apps it has; WebAuthn is not locked, since it cannot be guessed.  The
-  limiter's table has a fixed size; when it is full, entries that are still
-  waiting are never dropped, and if all of them are, an attempt that needs a
-  new entry is refused (`429`) until one stops waiting, while the accounts
-  and addresses already in it are limited as before.
+  per-network count has a cost: anyone in the same /48 (which may hold many
+  customers of one provider) or /24 (which may sit behind a carrier-grade
+  NAT) can make an account's code sign-in answer `429` for a while; passkeys
+  are not affected.  The limiter's table has a fixed size and never refuses
+  a new key when full: it drops a quarter of its entries, those not waiting
+  (each against its own key's cap) first, then those waiting with the fewest
+  failures.  Code counts are kept in a table of their own, which drops those
+  within their free failures first, so filling either table does not give an
+  account's password its free guesses back.
 - **CSRF.**  `SameSite=Lax`, plus an `Origin` check on every state-changing
   request; the WebAuthn challenge is itself a CSRF token for the ceremony.
 - **Clickjacking.**  `frame-ancestors 'none'`, and a strict CSP: the sign-in

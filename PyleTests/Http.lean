@@ -198,19 +198,46 @@ def rateLimitTests : IO Unit := do
   checkEq "and still waits" (← rl10.tryAcquire (some "holly") "10.5.0.1" 1020 |>.map
     (· matches .error _)) true
   check "the table stays within its cap" ((← rl10.size) ≤ 8) s!"{← rl10.size}"
-  -- Full of waiting entries: new keys are refused until one stops waiting,
-  -- the keys already there go on.
+  -- Full of waiting entries, renewed as soon as each wait ends: a new
+  -- address still gets through, and the table stays within its cap.
   let rl11 ← RateLimiter.new { tiny with maxEntries := 4 }
-  for _ in [0:p.freeFailures + 1] do discard <| rl11.tryAcquire (some "ida") "10.6.0.1" 1000
-  for _ in [0:p.freeFailures + 1] do discard <| rl11.tryAcquire (some "jon") "10.6.0.2" 1000
-  checkEq "a new key is refused while all entries wait, until the soonest wait ends"
-    ((← rl11.tryAcquire (some "kim") "10.6.0.3" 1000) matches .error 100) true
-  checkEq "nothing was recorded" (← rl11.size) 4
-  check "a key already there is not refused for want of room"
-    (← rl11.tryMark (Key.account "jon") 1001 1).isSome
-  check "but a mark for a new key is held back" (← rl11.tryMark (Key.codes "kim") 1001 60).isNone
-  check "once a wait is over, its entry makes room"
-    ((← rl11.tryAcquire (some "kim") "10.6.0.3" 1100) matches .ok _)
+  for i in [0:4] do
+    for _ in [0:p.freeFailures + 1] do discard <| rl11.tryAcquire none s!"10.6.0.{i}" 1000
+  for i in [0:4] do discard <| rl11.tryAcquire none s!"10.6.0.{i}" 1100
+  checkEq "the table is full of waiting entries"
+    ((← rl11.state.get).entries.toList.all fun (_, e) => tiny.waiting e 1101) true
+  checkEq "a new address still gets through"
+    ((← rl11.tryAcquire (some "kim") "10.6.1.1" 1101) matches .ok _) true
+  check "and the table stays within its cap" ((← rl11.size) ≤ 4) s!"{← rl11.size}"
+  -- An account key waits only as long as its own cap: past it, it is not
+  -- counted as waiting, and is dropped before entries that are.
+  let rl13 ← RateLimiter.new { tiny with maxEntries := 4, accountMaxDelay := 10 }
+  for _ in [0:p.freeFailures + 1] do discard <| rl13.tryAcquire (some "lou") "10.7.0.1" 1000
+  checkEq "an account key past its own cap is not waiting"
+    (((← rl13.state.get).entries.get? (Key.account "lou")).map (tiny.waiting · 1011)) (some false)
+  for i in [0:3] do discard <| rl13.tryAcquire none s!"10.7.1.{i}" 1011
+  check "and is dropped first when room is needed"
+    (!(← rl13.state.get).entries.contains (Key.account "lou"))
+  check "before the waiting address"
+    ((← rl13.state.get).entries.contains (Key.client "10.7.0.1"))
+  -- A code key past its free failures, idle once its own delay has run, is
+  -- kept however the tables are filled.
+  let flush : Policy := { p with maxEntries := 40, maxMarked := 40, sweepInterval := 1000000 }
+  let rl14 ← RateLimiter.new flush
+  let victim := Key.codes "victim"
+  for i in [0:10] do discard <| rl14.tryMark victim (1000 + 61 * i) 60
+  let last := 1000 + 61 * 9
+  let count (rl : RateLimiter) : IO (Option Nat) :=
+    return (← rl.state.get).marked.get? victim |>.map (·.failures)
+  checkEq "the code key counts ten failures" (← count rl14) (some 10)
+  for i in [0:60] do
+    discard <| rl14.tryAcquire (some s!"name{i}") s!"10.8.{i}.1" (last + 65)
+  checkEq "an idle code key survives a flush of the main table" (← count rl14) (some 10)
+  for i in [0:200] do discard <| rl14.tryMark (Key.codes s!"other{i}") (last + 70) 60
+  checkEq "and of the table of marks" (← count rl14) (some 10)
+  check "which stays within its cap" ((← rl14.markedSize) ≤ 40) s!"{← rl14.markedSize}"
+  check "and refuses no new mark for want of room"
+    (← rl14.tryMark (Key.codes "new") (last + 71) 60).isSome
   -- Two overlapping marks on one key, taken back in either order.
   let entryOf (rl : RateLimiter) (k : Key) : IO (Option (Nat × Nat)) :=
     return (← rl.state.get).entries.get? k |>.map fun e => (e.failures, e.lastFailure)

@@ -343,9 +343,12 @@ waits up to a minute after each one that is checked.  An attempt in that wait is
 `429` but fails like a wrong password (`401 authentication_failed`, the password still hashed, its
 result unused), and is not counted again; so the answer never says which factor was wrong, and one
 address cannot keep the owner out for more than a minute after its last checked attempt.  Many
-networks together can keep an account's code sign-in failing; passkeys are not affected.  If
-signing in with codes fails although the factors are right, wait a minute and try once more
-(or use a passkey): retrying at once only counts against your own address.  A client
+networks together can keep an account's code sign-in failing; passkeys are not affected.  The
+per-network count covers everyone in the same IPv6 /48, which may be many customers of one
+provider, or IPv4 /24, which may be behind a carrier-grade NAT: any of them can make an account's
+code sign-in answer `429` for up to fifteen minutes at a time, so a passkey is the sturdier way
+to sign in.  If signing in with codes fails although the factors are right, wait a minute and try
+once more (or use a passkey): retrying at once only counts against your own address.  A client
 address (an IPv6 client's /64) may have at most twenty WebAuthn ceremonies
 begun and not finished at once, its network (an IPv6 /48, an IPv4 /24) two hundred (`429`),
 and the server ten thousand (`503`).  A passkey sign-in without a name stores nothing until it

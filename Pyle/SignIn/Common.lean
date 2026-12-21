@@ -226,17 +226,14 @@ def jsonBody (r : Req) : Except Reply Json :=
 
 /-- Run `act` as one attempt against the limiter, for `account` (if the
 attempt names one; counted under `accountKeys`, its own key unless others are
-given, with their delay capped at `accountCap`) and the client address, with
-room kept for the keys in `reserve` (`RateLimiter.tryAcquireKeys`).  If the
-limiter says wait, answer `429` and record the refusal in the audit log as
-`event`. -/
+given, with their delay capped at `accountCap`) and the client address
+(`RateLimiter.tryAcquireKeys`).  If the limiter says wait, answer `429` and
+record the refusal in the audit log as `event`. -/
 def limited (ctx : Ctx) (r : Req) (event : Audit.Event) (account : Option String)
     (act : RateLimiter → Attempt → IO Reply)
     (accountKeys : List Key := (account.map Key.account).toList)
-    (accountCap : Nat := ctx.limiter.policy.accountMaxDelay) (reserve : List Key := []) :
-    IO Reply := do
-  match ← ctx.limiter.tryAcquireKeys accountKeys r.clientAddress (← ctx.clock) accountCap
-      reserve with
+    (accountCap : Nat := ctx.limiter.policy.accountMaxDelay) : IO Reply := do
+  match ← ctx.limiter.tryAcquireKeys accountKeys r.clientAddress (← ctx.clock) accountCap with
   | .error wait =>
     Audit.log ctx r event .refused (userName := account) (detail := "rate limited")
     return rateLimited wait

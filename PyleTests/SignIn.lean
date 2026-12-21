@@ -666,6 +666,16 @@ def codesAccountLimitTests : IO Unit :=
       s!"192.0.2.{i + 1}"
   checkEq "an IPv4 /24 shares a count too" (← codesIn net4 [("password", "incorrect horse"),
     ("totp", "000000")] "192.0.2.99").status.toCode 429
+  -- An IPv4 address written as an IPv4-mapped IPv6 one is in the /24 of the
+  -- address it maps.
+  let mapped ← fresh
+  for i in [0:p.freeFailures + 1] do
+    discard <| codesIn mapped [("password", "incorrect horse"), ("totp", "000000")]
+      s!"::ffff:192.0.3.{i + 1}"
+  checkEq "an IPv4-mapped address counts in the /24 it maps" (← codesIn mapped
+    [("password", "incorrect horse"), ("totp", "000000")] "192.0.3.99").status.toCode 429
+  checkEq "and another /24 does not" (← codesIn mapped
+    [("password", "incorrect horse"), ("totp", "000000")] "::ffff:192.0.4.1").status.toCode 401
 
 /-- Step-up, `max_age` and `acr=phr`. -/
 def stepUpTests : IO Unit := withCtx fun ctx clock => do
