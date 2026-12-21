@@ -19,7 +19,8 @@ def printable (c : Char) : Bool :=
   let n := c.toNat
   n ≥ 0x20 && !(0x7f ≤ n && n ≤ 0x9f) && n != 0xad && n != 0x61c && n != 0x180e &&
     !(0x200b ≤ n && n ≤ 0x200f) && !(0x2028 ≤ n && n ≤ 0x202e) &&
-    !(0x2060 ≤ n && n ≤ 0x206f) && n != 0xfeff && !(0xfff9 ≤ n && n ≤ 0xfffb)
+    !(0x2060 ≤ n && n ≤ 0x206f) && n != 0xfeff && !(0xfff9 ≤ n && n ≤ 0xfffb) &&
+    !(0xe0000 ≤ n && n ≤ 0xe007f)
 
 /-- What ends a field that was cut short. -/
 def truncationMarker : String := "…"
