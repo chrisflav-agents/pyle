@@ -266,9 +266,9 @@ def missing (m : Std.HashMap Key Entry) (keys : List Key) : Nat :=
 within `cap`: if it has none, drop the first quarter of its other entries in
 the order `first`, and at least enough to make the room.  The entries of
 `keys` themselves are never dropped, so an attempt cannot clear its own
-counts by needing room.  Dropping a quarter at
-once keeps the cost down: the sort is paid once per quarter of the table
-filled again, not once per new key. -/
+counts by needing room.  Dropping a quarter at once keeps the cost down: the
+sort is paid once per quarter of the table filled again, not once per new
+key. -/
 def evict (m : Std.HashMap Key Entry) (keys : List Key) (cap : Nat)
     (first : Entry → Entry → Bool) : Std.HashMap Key Entry :=
   let need := missing m keys
@@ -304,7 +304,7 @@ def Policy.dropsMarkBefore (p : Policy) (now : Nat) (a b : Entry) : Bool :=
 (`evict`).  A full table never refuses a key: it drops others. -/
 def State.prune (p : Policy) (st : State) (now : Nat) (keys marks : List Key) : State :=
   let st := if st.lastSweep + p.sweepInterval ≤ now then
-      let live := fun _ (e : Entry) => e.lastFailure + p.forgetAfter > now
+      let live := fun (_ : Key) (e : Entry) => decide (e.lastFailure + p.forgetAfter > now)
       { st with entries := st.entries.filter live, marked := st.marked.filter live,
                 lastSweep := now }
     else st

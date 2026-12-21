@@ -226,21 +226,21 @@ def rateLimitTests : IO Unit := do
   let rl14 ← RateLimiter.new flush
   let victim := Key.codes "victim"
   for i in [0:10] do discard <| rl14.tryMark victim (1000 + 61 * i) 60
-  let last := 1000 + 61 * 9
+  let lastMark := 1000 + 61 * 9
   let count (rl : RateLimiter) : IO (Option Nat) :=
     return (← rl.state.get).marked.get? victim |>.map (·.failures)
   checkEq "the code key counts ten failures" (← count rl14) (some 10)
   for i in [0:60] do
-    discard <| rl14.tryAcquire (some s!"name{i}") s!"10.8.{i}.1" (last + 65)
+    discard <| rl14.tryAcquire (some s!"name{i}") s!"10.8.{i}.1" (lastMark + 65)
   checkEq "an idle code key survives a flush of the main table" (← count rl14) (some 10)
-  for i in [0:200] do discard <| rl14.tryMark (Key.codes s!"other{i}") (last + 70) 60
+  for i in [0:200] do discard <| rl14.tryMark (Key.codes s!"other{i}") (lastMark + 70) 60
   checkEq "and of the table of marks" (← count rl14) (some 10)
   check "which stays within its cap" ((← rl14.markedSize) ≤ 40) s!"{← rl14.markedSize}"
   check "and refuses no new mark for want of room"
-    (← rl14.tryMark (Key.codes "new") (last + 71) 60).isSome
+    (← rl14.tryMark (Key.codes "new") (lastMark + 71) 60).isSome
   -- Two overlapping marks on one key, taken back in either order.
   let entryOf (rl : RateLimiter) (k : Key) : IO (Option (Nat × Nat)) :=
-    return (← rl.state.get).entries.get? k |>.map fun e => (e.failures, e.lastFailure)
+    return (← rl.state.get).marked.get? k |>.map fun e => (e.failures, e.lastFailure)
   let k := Key.codes "lena"
   for firstBack in [true, false] do
     let rl ← RateLimiter.new p
