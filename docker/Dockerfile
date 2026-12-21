@@ -3,10 +3,14 @@
 #
 # Build context is the repository root:  docker build -f docker/Dockerfile .
 
+# The base image is pinned by digest, so that a build uses the image that was
+# reviewed; to update it, look up the current digest of bookworm-slim and
+# replace both.
+
 # ---- Build ----
 # No official Lean image: elan installs exactly the toolchain lean-toolchain
 # pins, as `lake` would locally.
-FROM debian:bookworm-slim AS build
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS build
 # `build-essential` for the `cc` that compiles the C shims under ffi/,
 # `libssl-dev` for the OpenSSL headers they include.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -42,7 +46,7 @@ COPY ffi ./ffi
 RUN lake build pyle
 
 # ---- Runtime ----
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 # `curl` is for the health check.  No libssl: the binary carries its own.
 RUN apt-get update && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
