@@ -187,6 +187,58 @@ def rateLimitTests : IO Unit := do
   for i in [0:20] do discard <| rl6.tryAcquire none s!"10.1.0.{i}" 1000
   discard <| rl6.tryAcquire none "10.2.0.1" 5000
   checkEq "forgotten entries are swept" (← rl6.size) 1
+  -- A full table drops entries that are not waiting, and never one that is.
+  let tiny : Policy :=
+    { p with maxEntries := 8, sweepInterval := 1000000, baseDelay := 100, maxDelay := 600 }
+  let rl10 ← RateLimiter.new tiny
+  for _ in [0:p.freeFailures + 1] do discard <| rl10.tryAcquire (some "holly") "10.3.0.1" 1000
+  for i in [0:20] do discard <| rl10.tryAcquire none s!"10.4.0.{i}" (1000 + i)
+  check "a waiting account is kept when the table is full"
+    ((← rl10.state.get).entries.contains (Key.account "holly"))
+  checkEq "and still waits" (← rl10.tryAcquire (some "holly") "10.5.0.1" 1020 |>.map
+    (· matches .error _)) true
+  check "the table stays within its cap" ((← rl10.size) ≤ 8) s!"{← rl10.size}"
+  -- Full of waiting entries: new keys are refused until one stops waiting,
+  -- the keys already there go on.
+  let rl11 ← RateLimiter.new { tiny with maxEntries := 4 }
+  for _ in [0:p.freeFailures + 1] do discard <| rl11.tryAcquire (some "ida") "10.6.0.1" 1000
+  for _ in [0:p.freeFailures + 1] do discard <| rl11.tryAcquire (some "jon") "10.6.0.2" 1000
+  checkEq "a new key is refused while all entries wait, until the soonest wait ends"
+    ((← rl11.tryAcquire (some "kim") "10.6.0.3" 1000) matches .error 100) true
+  checkEq "nothing was recorded" (← rl11.size) 4
+  check "a key already there is not refused for want of room"
+    (← rl11.tryMark (Key.account "jon") 1001 1).isSome
+  check "but a mark for a new key is held back" (← rl11.tryMark (Key.codes "kim") 1001 60).isNone
+  check "once a wait is over, its entry makes room"
+    ((← rl11.tryAcquire (some "kim") "10.6.0.3" 1100) matches .ok _)
+  -- Two overlapping marks on one key, taken back in either order.
+  let entryOf (rl : RateLimiter) (k : Key) : IO (Option (Nat × Nat)) :=
+    return (← rl.state.get).entries.get? k |>.map fun e => (e.failures, e.lastFailure)
+  let k := Key.codes "lena"
+  for firstBack in [true, false] do
+    let rl ← RateLimiter.new p
+    let some m1 ← rl.tryMark k 1000 60 | check "the first mark is made" false
+    let some m2 ← rl.tryMark k 1010 60 | check "the second mark is made" false
+    if firstBack then
+      rl.unmark m1
+      checkEq "taking back the first leaves the second's failure and time"
+        (← entryOf rl k) (some (1, 1010))
+      rl.unmark m2
+    else
+      rl.unmark m2
+      checkEq "taking back the second leaves the first's failure and time"
+        (← entryOf rl k) (some (1, 1000))
+      rl.unmark m1
+    checkEq s!"taking back both leaves nothing ({if firstBack then "first" else "second"} first)"
+      (← entryOf rl k) none
+  -- Marks on a key with earlier failures leave those, and their time.
+  let rl12 ← RateLimiter.new p
+  for _ in [0:2] do discard <| rl12.tryMark k 900 60
+  let some m1 ← rl12.tryMark k 1000 60 | check "a mark is made" false
+  let some m2 ← rl12.tryMark k 1010 60 | check "another mark is made" false
+  rl12.unmark m2
+  rl12.unmark m1
+  checkEq "taking back two marks leaves the earlier failures" (← entryOf rl12 k) (some (2, 900))
 
 /-- Whether `sub` occurs in `s`. -/
 def containsStr (s sub : String) : Bool := (s.splitOn sub).length > 1

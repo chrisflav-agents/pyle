@@ -234,27 +234,31 @@ structure State where
   /-- The stamp the next recorded failure gets; it only increases. -/
   nextStamp : Nat := 1
 
+/-- How many of `keys` the table does not hold. -/
+def State.missing (st : State) (keys : List Key) : Nat :=
+  (keys.eraseDups.filter (!st.entries.contains ·)).length
+
+/-- Whether the table has room for the keys in `keys` it does not hold yet. -/
+def State.hasRoom (p : Policy) (st : State) (keys : List Key) : Bool :=
+  st.entries.size + st.missing keys ≤ p.maxEntries
+
 /-- Drop forgotten entries, if a sweep is due; and if the table has no room
-for `incoming` more, the oldest quarter (and at least enough to make room) of
-the entries that are not waiting.  An entry that is waiting is never dropped,
-so the table may stay full (`State.hasRoom`). -/
-def State.prune (p : Policy) (st : State) (now : Nat) (incoming : Nat := 1) : State := Id.run do
+for those of `keys` it does not hold, the oldest quarter (and at least enough
+to make room) of the entries that are not waiting.  An entry that is waiting
+is never dropped, so the table may stay full (`State.hasRoom`). -/
+def State.prune (p : Policy) (st : State) (now : Nat) (keys : List Key) : State := Id.run do
   let mut st := st
-  let full (st : State) := st.entries.size + incoming > p.maxEntries
+  let full (st : State) := !st.hasRoom p keys
   if st.lastSweep + p.sweepInterval ≤ now || full st then
     let live := st.entries.filter fun _ e => e.lastFailure + p.forgetAfter > now
     st := { st with entries := live, lastSweep := now }
   if full st then
     let idle := st.entries.toArray.filter (fun (_, e) => !p.waiting e now)
       |>.qsort (fun a b => a.2.lastFailure < b.2.lastFailure)
-    let drop := max (st.entries.size + incoming - p.maxEntries) (st.entries.size / 4)
+    let drop := max (st.entries.size + st.missing keys - p.maxEntries) (st.entries.size / 4)
     let kept := (idle.extract 0 drop).foldl (fun m (k, _) => m.erase k) st.entries
     st := { st with entries := kept }
   return st
-
-/-- Whether the table has room for the keys in `keys` it does not hold yet. -/
-def State.hasRoom (p : Policy) (st : State) (keys : List Key) : Bool :=
-  st.entries.size + (keys.eraseDups.filter (!st.entries.contains ·)).length ≤ p.maxEntries
 
 /-- How long until the soonest entry stops waiting, at least a second: when
 the table is full of waiting entries, how long until one can be dropped. -/
@@ -309,7 +313,7 @@ def RateLimiter.tryAcquireKeys (rl : RateLimiter) (accounts : List Key) (client 
     let p := rl.policy
     let ck := Key.client client
     let keys := accounts ++ [ck] ++ reserve
-    let st := st.prune p now (incoming := keys.length)
+    let st := st.prune p now keys
     let waitOf (k : Key) (cap : Nat) := (st.entries.get? k).elim 0 (p.waitCapped · now cap)
     let wait := accounts.foldl (fun w k => max w (waitOf k accountCap)) (waitOf ck p.maxDelay)
     if wait > 0 then (.error wait, st)
@@ -340,8 +344,8 @@ def State.takeBack (st : State) (k : Key) (before : Option Entry) (stamp : Nat) 
     | some e =>
       if e.failures ≤ 1 then st.entries.erase k
       else
-        let e := if e.stamp == stamp then before.getD e else e
-        st.entries.insert k { e with failures := e.failures - 1 }
+        let kept := if e.stamp == stamp then before.getD e else e
+        st.entries.insert k { kept with failures := e.failures - 1 }
     | none => st.entries
   { st with entries }
 
@@ -371,7 +375,7 @@ attempt succeeds. -/
 def RateLimiter.tryMark (rl : RateLimiter) (k : Key) (now cap : Nat) : IO (Option Mark) :=
   rl.state.modifyGet fun st =>
     let p := rl.policy
-    let st := st.prune p now
+    let st := st.prune p now [k]
     let before := st.entries.get? k
     if before.elim 0 (p.waitCapped · now cap) > 0 || !st.hasRoom p [k] then (none, st)
     else
