@@ -524,7 +524,7 @@ def codeTests : IO Unit :=
   for i in [0:5] do
     discard <| postJson ctx "/signin/codes"
       (Json.mkObj [("name", "dave"), ("password", pw), ("totp", wrong)])
-      (client := s!"203.0.113.{i}")
+      (client := s!"198.51.{i}.7")
   check "five wrong codes lock TOTP"
     ((← ctx.store.totpLock dave.id).lockedUntil > (← clock.get))
   check "audited" ((← auditSummary ctx).contains ("totp-locked", "refused"))
@@ -600,15 +600,15 @@ def codesAccountLimitTests : IO Unit :=
   let mut rightPw := #[]
   for i in [0:p.freeFailures + 2] do
     rightPw := rightPw.push (← codesIn c1 [("password", pw), ("recovery", "AAAAA-AAAAA")]
-      s!"203.0.113.{i}")
-  let next ← codesIn c1 [("password", pw), ("recovery", "AAAAA-AAAAA")] "203.0.113.200"
+      s!"198.51.{i}.7")
+  let next ← codesIn c1 [("password", pw), ("recovery", "AAAAA-AAAAA")] "198.51.200.7"
   let c2 ← fresh
   let mut wrongPw := #[]
   for i in [0:p.freeFailures + 2] do
     wrongPw := wrongPw.push (← codesIn c2 [("password", "incorrect horse"),
-      ("recovery", "AAAAA-AAAAA")] s!"203.0.113.{i}")
+      ("recovery", "AAAAA-AAAAA")] s!"198.51.{i}.7")
   let nextWrong ← codesIn c2 [("password", "incorrect horse"), ("recovery", "AAAAA-AAAAA")]
-    "203.0.113.200"
+    "198.51.200.7"
   checkEq "a right password with a wrong recovery code is answered as a wrong password"
     (rightPw.map shape) (wrongPw.map shape)
   checkEq "and so is the next attempt" (shape next) (shape nextWrong)
@@ -642,6 +642,40 @@ def codesAccountLimitTests : IO Unit :=
   clock.set (last + p.codesMaxDelay)
   let owner ← codesIn c4 [("password", pw), ("totp", totpAt secret (← clock.get))] "2001:db8:2::1"
   checkEq "one address cannot keep the owner out past the cap" owner.status.toCode 200
+  -- One network is one count, however many /64s it hands out; its `429`
+  -- comes before any factor is looked at, so it is the same for the right
+  -- password and a wrong one.
+  let c5 ← fresh
+  let mut net := #[]
+  for i in [0:p.freeFailures + 2] do
+    net := net.push (← codesIn c5 [("password", "incorrect horse"), ("totp", "000000")]
+      s!"2001:db8:5:{i}::1")
+  checkEq "the /64s of one /48 share a count" (net.map (·.status.toCode))
+    ((List.replicate (p.freeFailures + 1) 401).toArray.push 429)
+  let wrongIn ← codesIn c5 [("password", "incorrect horse"), ("totp", "000000")]
+    "2001:db8:5:ff::1"
+  let rightIn ← codesIn c5 [("password", pw), ("totp", totpAt secret (← clock.get))]
+    "2001:db8:5:fe::1"
+  checkEq "and a right password is refused alike" (shape rightIn) (shape wrongIn)
+  checkEq "with 429" rightIn.status.toCode 429
+  let other ← codesIn c5 [("password", "incorrect horse"), ("totp", "000000")] "2001:db8:6::1"
+  checkEq "another network is not refused" other.status.toCode 401
+  let net4 ← fresh
+  for i in [0:p.freeFailures + 1] do
+    discard <| codesIn net4 [("password", "incorrect horse"), ("totp", "000000")]
+      s!"192.0.2.{i + 1}"
+  checkEq "an IPv4 /24 shares a count too" (← codesIn net4 [("password", "incorrect horse"),
+    ("totp", "000000")] "192.0.2.99").status.toCode 429
+  -- An IPv4 address written as an IPv4-mapped IPv6 one is in the /24 of the
+  -- address it maps.
+  let mapped ← fresh
+  for i in [0:p.freeFailures + 1] do
+    discard <| codesIn mapped [("password", "incorrect horse"), ("totp", "000000")]
+      s!"::ffff:192.0.3.{i + 1}"
+  checkEq "an IPv4-mapped address counts in the /24 it maps" (← codesIn mapped
+    [("password", "incorrect horse"), ("totp", "000000")] "192.0.3.99").status.toCode 429
+  checkEq "and another /24 does not" (← codesIn mapped
+    [("password", "incorrect horse"), ("totp", "000000")] "::ffff:192.0.4.1").status.toCode 401
 
 /-- Step-up, `max_age` and `acr=phr`. -/
 def stepUpTests : IO Unit := withCtx fun ctx clock => do

@@ -336,13 +336,19 @@ for; nothing is signed in), `401 sign_in_required`, `403 step_up_required`,
 must reach; without one, `mfa`.  Every endpoint that checks a factor is rate limited per client
 address and per account, and every attempt is in the audit log, a successful one with the level it
 reached.  At `/signin/codes`, where anyone may try any account, an attempt counts against the
-account per client address, which back off to fifteen minutes.  Every failed attempt, whichever
+account per client address and per network (an IPv6 /48, an IPv4 /24) and against the address,
+which back off to fifteen minutes and answer `429`.  Every failed attempt, whichever
 factor failed, also counts against the account from every address: after three, its code sign-in
 waits up to a minute after each one that is checked.  An attempt in that wait is not answered with
 `429` but fails like a wrong password (`401 authentication_failed`, the password still hashed, its
 result unused), and is not counted again; so the answer never says which factor was wrong, and one
 address cannot keep the owner out for more than a minute after its last checked attempt.  Many
-addresses together can keep an account's code sign-in failing; passkeys are not affected.  A client
+networks together can keep an account's code sign-in failing; passkeys are not affected.  The
+per-network count covers everyone in the same IPv6 /48, which may be many customers of one
+provider, or IPv4 /24, which may be behind a carrier-grade NAT: any of them can make an account's
+code sign-in answer `429` for up to fifteen minutes at a time, so a passkey is the sturdier way
+to sign in.  If signing in with codes fails although the factors are right, wait a minute and try
+once more (or use a passkey): retrying at once only counts against your own address.  A client
 address (an IPv6 client's /64) may have at most twenty WebAuthn ceremonies
 begun and not finished at once, its network (an IPv6 /48, an IPv4 /24) two hundred (`429`),
 and the server ten thousand (`503`).  A passkey sign-in without a name stores nothing until it
@@ -930,8 +936,9 @@ A declared client that breaks one of them stops pyle from starting, with an
 error that names the client and the rule (`the client 'wiki': a client's name
 has at most 128 characters (this one has 140)`); shorten it in the
 configuration before upgrading.  A client registered earlier with `pyle client`
-keeps working; a change to its name or addresses must bring them within the
-rules.
+keeps working; any change to it, even one that leaves its name and addresses
+alone (its scopes, say, or its minimum level), must bring the whole client
+within the rules first.
 
 ### Docker
 

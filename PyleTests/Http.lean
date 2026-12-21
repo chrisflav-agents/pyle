@@ -187,6 +187,113 @@ def rateLimitTests : IO Unit := do
   for i in [0:20] do discard <| rl6.tryAcquire none s!"10.1.0.{i}" 1000
   discard <| rl6.tryAcquire none "10.2.0.1" 5000
   checkEq "forgotten entries are swept" (← rl6.size) 1
+  -- A full table drops entries that are not waiting, and never one that is.
+  let tiny : Policy :=
+    { p with maxEntries := 8, sweepInterval := 1000000, baseDelay := 100, maxDelay := 600 }
+  let rl10 ← RateLimiter.new tiny
+  for _ in [0:p.freeFailures + 1] do discard <| rl10.tryAcquire (some "holly") "10.3.0.1" 1000
+  for i in [0:20] do discard <| rl10.tryAcquire none s!"10.4.0.{i}" (1000 + i)
+  check "a waiting account is kept when the table is full"
+    ((← rl10.state.get).entries.contains (Key.account "holly"))
+  checkEq "and still waits" (← rl10.tryAcquire (some "holly") "10.5.0.1" 1020 |>.map
+    (· matches .error _)) true
+  check "the table stays within its cap" ((← rl10.size) ≤ 8) s!"{← rl10.size}"
+  -- Full of waiting entries, renewed as soon as each wait ends: a new
+  -- address still gets through, and the table stays within its cap.
+  let rl11 ← RateLimiter.new { tiny with maxEntries := 4 }
+  for i in [0:4] do
+    for _ in [0:p.freeFailures + 1] do discard <| rl11.tryAcquire none s!"10.6.0.{i}" 1000
+  for i in [0:4] do discard <| rl11.tryAcquire none s!"10.6.0.{i}" 1100
+  checkEq "the table is full of waiting entries"
+    ((← rl11.state.get).entries.toList.all fun (_, e) => tiny.waiting e 1101) true
+  checkEq "a new address still gets through"
+    ((← rl11.tryAcquire (some "kim") "10.6.1.1" 1101) matches .ok _) true
+  check "and the table stays within its cap" ((← rl11.size) ≤ 4) s!"{← rl11.size}"
+  -- An account key waits only as long as its own cap: past it, it is not
+  -- counted as waiting, and is dropped before entries that are.
+  let rl13 ← RateLimiter.new { tiny with maxEntries := 4, accountMaxDelay := 10 }
+  for _ in [0:p.freeFailures + 1] do discard <| rl13.tryAcquire (some "lou") "10.7.0.1" 1000
+  checkEq "an account key past its own cap is not waiting"
+    (((← rl13.state.get).entries.get? (Key.account "lou")).map (tiny.waiting · 1011)) (some false)
+  for i in [0:3] do discard <| rl13.tryAcquire none s!"10.7.1.{i}" 1011
+  check "and is dropped first when room is needed"
+    (!(← rl13.state.get).entries.contains (Key.account "lou"))
+  check "before the waiting address"
+    ((← rl13.state.get).entries.contains (Key.client "10.7.0.1"))
+  -- A code key past its free failures, idle once its own delay has run, is
+  -- kept however the tables are filled.
+  let flush : Policy := { p with maxEntries := 40, maxMarked := 40, sweepInterval := 1000000 }
+  let rl14 ← RateLimiter.new flush
+  let victim := Key.codes "victim"
+  for i in [0:10] do discard <| rl14.tryMark victim (1000 + 61 * i) 60
+  let lastMark := 1000 + 61 * 9
+  let count (rl : RateLimiter) : IO (Option Nat) :=
+    return (← rl.state.get).marked.get? victim |>.map (·.failures)
+  checkEq "the code key counts ten failures" (← count rl14) (some 10)
+  for i in [0:60] do
+    discard <| rl14.tryAcquire (some s!"name{i}") s!"10.8.{i}.1" (lastMark + 65)
+  checkEq "an idle code key survives a flush of the main table" (← count rl14) (some 10)
+  for i in [0:200] do discard <| rl14.tryMark (Key.codes s!"other{i}") (lastMark + 70) 60
+  checkEq "and of the table of marks" (← count rl14) (some 10)
+  check "which stays within its cap" ((← rl14.markedSize) ≤ 40) s!"{← rl14.markedSize}"
+  check "and refuses no new mark for want of room"
+    (← rl14.tryMark (Key.codes "new") (lastMark + 71) 60).isSome
+  -- A full table whose entries all failed in the same second, as a flood
+  -- leaves it: making room sorts it in about n log n, not n², and drops the
+  -- entries recorded first.  The stamps are handed out shuffled, so the
+  -- order has to come from them.
+  let n := 60000
+  let sameSecond (failures : Nat) : IO (Std.HashMap Key Entry) := do
+    let mut m : Std.HashMap Key Entry := {}
+    for i in [0:n] do
+      m := m.insert { hi := i.toUInt64, lo := 7 }
+        { failures, lastFailure := 5000, stamp := (i * 7919) % n + 1, cap := 60 }
+    return m
+  let fresh : Key := { hi := n.toUInt64, lo := 7 }
+  for (label, failures, first) in [("main table", 1, p.dropsBefore 5000),
+      ("table of marks", 1, p.dropsMarkBefore 5000),
+      ("table of waiting entries", 9, p.dropsBefore 5000)] do
+    let out ← IO.mkRef (∅ : Std.HashMap Key Entry)
+    let m ← sameSecond failures
+    let t0 ← IO.monoMsNow
+    -- Through a ref, so that the sort runs between the two clock readings.
+    out.set (evict m [fresh] n first)
+    let t1 ← IO.monoMsNow
+    let kept ← out.get
+    let size := kept.size
+    check s!"a full {label} from one second makes room quickly" (t1 - t0 < 10000)
+      s!"{t1 - t0} ms"
+    checkEq s!"by dropping a quarter of it" size (n - n / 4)
+    check s!"those recorded first"
+      (kept.toList.all fun (_, e) => e.stamp > n / 4)
+  -- Two overlapping marks on one key, taken back in either order.
+  let entryOf (rl : RateLimiter) (k : Key) : IO (Option (Nat × Nat)) :=
+    return (← rl.state.get).marked.get? k |>.map fun e => (e.failures, e.lastFailure)
+  let k := Key.codes "lena"
+  for firstBack in [true, false] do
+    let rl ← RateLimiter.new p
+    let some m1 ← rl.tryMark k 1000 60 | check "the first mark is made" false
+    let some m2 ← rl.tryMark k 1010 60 | check "the second mark is made" false
+    if firstBack then
+      rl.unmark m1
+      checkEq "taking back the first leaves the second's failure and time"
+        (← entryOf rl k) (some (1, 1010))
+      rl.unmark m2
+    else
+      rl.unmark m2
+      checkEq "taking back the second leaves the first's failure and time"
+        (← entryOf rl k) (some (1, 1000))
+      rl.unmark m1
+    checkEq s!"taking back both leaves nothing ({if firstBack then "first" else "second"} first)"
+      (← entryOf rl k) none
+  -- Marks on a key with earlier failures leave those, and their time.
+  let rl12 ← RateLimiter.new p
+  for _ in [0:2] do discard <| rl12.tryMark k 900 60
+  let some m1 ← rl12.tryMark k 1000 60 | check "a mark is made" false
+  let some m2 ← rl12.tryMark k 1010 60 | check "another mark is made" false
+  rl12.unmark m2
+  rl12.unmark m1
+  checkEq "taking back two marks leaves the earlier failures" (← entryOf rl12 k) (some (2, 900))
 
 /-- Whether `sub` occurs in `s`. -/
 def containsStr (s sub : String) : Bool := (s.splitOn sub).length > 1
