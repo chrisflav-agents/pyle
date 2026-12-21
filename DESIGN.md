@@ -690,17 +690,22 @@ family (`pyle sessions revoke --all`), and new authenticator apps.
   whether it exists.
 - **Rate limits** per account and per client address, with exponential
   back-off, on every endpoint that checks a factor.  Where anyone may try
-  any account (signing in with codes), the account is counted per address,
-  and every failed attempt, whichever factor failed, also counts against the
+  any account (signing in with codes), the account is counted per address
+  and per network (an IPv6 /48, an IPv4 /24, so that a network's many /64s
+  count as one), and every failed attempt, whichever factor failed, also counts against the
   account from every address.  That count is never answered with `429`:
   while it must wait, an attempt fails as a wrong password does, so the
   answer never depends on which factor was wrong.  Its delay is capped at a
   minute and attempts held back by it are not counted again, so one address
-  cannot keep the owner out for longer.  The trade-off: many addresses
+  cannot keep the owner out for longer.  The trade-off: many networks
   together can keep an account's code sign-in failing, but get one checked
   password per minute at most; passkeys are not affected.  Five failed TOTP codes
   lock TOTP for that account for fifteen minutes, however many authenticator
-  apps it has; WebAuthn is not locked, since it cannot be guessed.
+  apps it has; WebAuthn is not locked, since it cannot be guessed.  The
+  limiter's table has a fixed size; when it is full, entries that are still
+  waiting are never dropped, and if all of them are, an attempt that needs a
+  new entry is refused (`429`) until one stops waiting, while the accounts
+  and addresses already in it are limited as before.
 - **CSRF.**  `SameSite=Lax`, plus an `Origin` check on every state-changing
   request; the WebAuthn challenge is itself a CSRF token for the ceremony.
 - **Clickjacking.**  `frame-ancestors 'none'`, and a strict CSP: the sign-in

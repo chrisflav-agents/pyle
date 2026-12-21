@@ -62,7 +62,7 @@ password would be, without its factors deciding anything, so the answer is
 the same whether or not a password was right.  Its delay is capped at
 `codesMaxDelay` and only evaluated attempts count towards it, so one address
 — held back by its own keys — cannot keep the owner out for longer than that
-after its last evaluated attempt.  The trade-off: many addresses together can
+after its last evaluated attempt.  The trade-off: many networks together can
 keep an account's code sign-in failing, in exchange for one evaluated guess
 per `codesMaxDelay` against its password at most; a passkey is not affected.
 The network count is what makes "many" mean many networks: without it a
