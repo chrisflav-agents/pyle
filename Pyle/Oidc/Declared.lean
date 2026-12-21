@@ -203,16 +203,6 @@ def plan (registered : List Registered) (wanted : List Wanted) (exclusive : Bool
       else [Change.update w what]
   others ++ ours
 
-/-- What `revokeGrantsIn` removed. -/
-structure Revoked where
-  /-- Refresh-token families revoked. -/
-  families : Nat
-  /-- Authorization codes deleted. -/
-  codes : Nat
-  /-- Device codes deleted, pending or approved. -/
-  deviceCodes : Nat
-  deriving Repr, DecidableEq
-
 /-- The audit record for a change; `revoked`, what a `revokeGrants` removed. -/
 def Change.record (revoked : Revoked := ⟨0, 0, 0⟩) : Change → Audit.Record
   | .create w =>
@@ -247,22 +237,6 @@ def registeredClients (c : SQLite) : IO (List Registered) := do
                              requiredGroups := ← colList st 9 },
                declared := (← colInt st 10) == 1 : Registered }
   return rows.toList
-
-/-- Delete everything issued to a client that its authentication was needed
-to redeem: its authorization codes, its device codes (pending or approved),
-and its refresh tokens, whose families are recorded in `revoked_families` so
-that nothing is added to them again.  On the connection, in the caller's
-transaction. -/
-def revokeGrantsIn (c : SQLite) (id : String) (now : Nat) : IO Revoked := do
-  let families ← query c "SELECT DISTINCT family FROM refresh_tokens WHERE client_id = ?" #[id]
-    (colBlob · 0)
-  for f in families do
-    discard <| exec c
-      "INSERT OR IGNORE INTO revoked_families (family, revoked) VALUES (?, ?)" #[f, now]
-    discard <| exec c "DELETE FROM refresh_tokens WHERE family = ?" #[f]
-  let codes ← exec c "DELETE FROM codes WHERE client_id = ?" #[id]
-  let deviceCodes ← exec c "DELETE FROM device_codes WHERE client_id = ?" #[id]
-  return { families := families.size, codes, deviceCodes }
 
 /-- Make one change on the connection; its audit record. -/
 def Change.apply (c : SQLite) (now : Nat) (ch : Change) : IO Audit.Record := do
@@ -321,10 +295,23 @@ def undeclaredWarnings (registered : List Registered) (config : Config) : List S
         {r.client.id}`, or set exclusiveClients"
     else none
 
+/-- A warning for each stored client with a redirect URI or post-logout
+address that `validRedirectUri` refuses, as one registered before the check
+was tightened may have: pyle still redirects to it until it is changed. -/
+def storedUriWarnings (store : Store) : IO (List String) := do
+  (← store.listClients).toList.filterMapM fun cl => do
+    let postLogout := ((← store.clientSettings cl.id).map (·.postLogoutRedirectUris)).getD []
+    match (cl.redirectUris ++ postLogout).filter (!validRedirectUri ·) with
+    | [] => return none
+    | bad => return some s!"the client '{cl.id}' has redirect URIs that would now be refused: \
+        {", ".intercalate bad}; change them"
+
 /-- What to warn about when pyle starts, before `reconcileClients`: clients
-taken out of the configuration that stay (`undeclaredWarnings`), and each
-`secretFile` its group or everyone may read.  A secret file that cannot be
-examined is left to `reconcileClients`, which stops the start. -/
+taken out of the configuration that stay (`undeclaredWarnings`), each
+`secretFile` its group or everyone may read, and stored clients with a
+redirect URI that would now be refused (`storedUriWarnings`).  A secret file
+that cannot be examined is left to `reconcileClients`, which stops the
+start. -/
 def startWarnings (store : Store) (config : Config) : IO (List String) := do
   let gone := undeclaredWarnings (← store.run registeredClients) config
   let files ← config.clients.filterMapM fun d => do
@@ -337,7 +324,7 @@ def startWarnings (store : Store) (config : Config) : IO (List String) := do
             by everyone (mode {String.ofList (Nat.toDigits 8 m.toNat)}); make it 0600 or 0400"
         else none
     | _ => return none
-  return gone ++ files
+  return gone ++ files ++ (← storedUriWarnings store)
 
 /-- Whether a client may not be changed by hand: it is declared in the
 configuration, or marked declared in the database by an earlier start. -/
