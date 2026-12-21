@@ -129,6 +129,14 @@ def matchPattern : List Segment → List String → Option (List (String × Stri
   | .param n :: ps, s :: ss => return (n, s) :: (← matchPattern ps ss)
   | _, _ => none
 
+/-- A route's pattern as text, its parameters as `<name>`: what is logged
+of a request that failed, since a path may carry a secret (an invitation's
+token). -/
+def showPattern (pattern : List Segment) : String :=
+  "/" ++ "/".intercalate (pattern.map fun
+    | .lit l => l
+    | .param n => s!"<{n}>")
+
 /-- The upper-case name of a method, for `Allow`. -/
 def methodName (m : Method) : String := toString m
 
@@ -156,7 +164,7 @@ where
     let headers := if rt.csrf == .exempt then r.headers.filter (·.1 != "cookie") else r.headers
     try rt.handler ctx { r with params, headers }
     catch e =>
-      IO.eprintln s!"pyle: {methodName r.method} {r.path}: {e}"
+      IO.eprintln s!"pyle: {methodName r.method} {showPattern rt.pattern}: {e}"
       return Reply.error .internalServerError "server_error"
 
 end Http

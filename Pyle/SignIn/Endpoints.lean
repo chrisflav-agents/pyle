@@ -231,6 +231,14 @@ def finishAssertion (purpose : ChallengePurpose) : Handler := fun ctx r => do
     match ← checkAssertion ctx purpose resp with
     | .error e =>
       Audit.log ctx r event .failure (factor := some credLabel) (detail := e.reason)
+      if let .failed .possiblyCloned := e then
+        -- An entry of its own, naming the account, so that it is not lost
+        -- among the failed sign-ins.
+        let owner ← match ← ctx.store.findCredential resp.credentialId with
+          | some cred => userName ctx cred.user
+          | none => pure none
+        Audit.log ctx r .credentialPossiblyCloned .refused (userName := owner)
+          (factor := some credLabel) (detail := "the signature counter did not increase")
       return authenticationFailed
     | .ok ca =>
       -- A phishing-resistant assertion stands alone, at its own level;
@@ -292,17 +300,18 @@ def namedAllowList (rootKey : ByteArray) (name : String) (ids : List ByteArray) 
     Secrets.paddingCredentialId rootKey name i
   (ids ++ padding).map (descriptor · [])
 
-/-- `POST /signin/webauthn/begin`: options for a passkey (`{}`) or for a named
-account's security keys (`{"name"}`). -/
+/-- `POST /signin/webauthn/begin`: options for a passkey (`{}`), with a
+self-contained challenge that is not stored, or for a named account's
+security keys (`{"name"}`), with a stored one. -/
 def beginSignIn : Handler := fun ctx r => do
   let j ← match jsonBody r with
     | .ok j => pure j
     | .error rep => return rep
   match (strField j "name").map normaliseName |>.filter (!·.isEmpty) with
   | none =>
-    let ch ← match ← newChallenge ctx r .authenticate none with
-      | .ok ch => pure ch
-      | .error rep => return rep
+    -- The discoverable flow stores nothing until it is answered.
+    let ch := Secrets.selfContainedChallenge ctx.rootKey ((← ctx.clock) + challengeSeconds)
+      (← Crypto.randomBytes 16)
     return .json (requestOptions ctx ch [] "required")
   | some name =>
     let user ← ctx.store.findUserByName name
@@ -338,7 +347,18 @@ def beginStepUp : Handler := fun ctx r => do
 
 /-- `POST /signin/codes`: sign in, or step up, with two of a password, a TOTP
 code and a recovery code.  Fewer than two, or a body asking for more than
-`mfa`, is refused before anything is checked. -/
+`mfa`, is refused before anything is checked.
+
+Anyone may try any account here, so an attempt is counted against the
+account per client address (`Key.accountAt`) and against the address, which
+answer `429` when they must wait.  Every failed attempt, whichever factor
+failed, also counts against the account's code key (`Key.codes`), from every
+address; while that key must wait (at most `codesMaxDelay`), an attempt fails
+as a wrong password does — the password is still hashed, its result unused —
+so neither the status nor the body nor the headers tell which factor was
+wrong, or whether the password was right.  Such an attempt is not counted
+against the code key again, so the owner is held back for at most
+`codesMaxDelay` after the last attempt that was looked at. -/
 def signInWithCodes : Handler := fun ctx r => do
   let j ← match jsonBody r with
     | .ok j => pure j
@@ -356,9 +376,19 @@ def signInWithCodes : Handler := fun ctx r => do
     return Reply.error .badRequest "two_factors_required"
       "two of a password, a TOTP code and a recovery code are needed"
   unless Acr.mfa.satisfies want do return strongerRequired want
-  limited ctx r .signIn (some name) fun lim attempt => do
+  limited ctx r .signIn (some name) (accountKey := some (Key.accountAt name r.clientAddress))
+      (accountCap := ctx.limiter.policy.maxDelay) fun lim attempt => do
     let user ← ctx.store.findUserByName name
-    let some user := user.filter (!·.disabled)
+    let user := user.filter (!·.disabled)
+    let some mark ← lim.tryMark (Key.codes name) (← ctx.clock) lim.policy.codesMaxDelay
+      | -- Held back: the same work and answer as a wrong first factor.
+        if let some p := extras.password then discard <| checkPassword ctx (user.map (·.id)) p
+        else if let (some u, some code) := (user, extras.recovery) then
+          discard <| recoveryCodeValid ctx u.id code
+        Audit.log ctx r .signIn .failure (userName := some name)
+          (detail := "held back by earlier failures")
+        return authenticationFailed
+    let some user := user
       | if let some p := extras.password then discard <| checkPassword ctx none p
         Audit.log ctx r .signIn .failure (userName := some name) (detail := "unknown user")
         return authenticationFailed
@@ -375,7 +405,9 @@ def signInWithCodes : Handler := fun ctx r => do
         Audit.log ctx r .signIn .failure (userName := some name)
           (detail := s!"{want.identifier} asked for")
         return strongerRequired want
-      concludeAndRecord ctx r .signIn name sa ret false lim [attempt]
+      let reply ← concludeAndRecord ctx r .signIn name sa ret false lim [attempt]
+      if reply.status.toCode < 300 then lim.unmark mark
+      return reply
 
 end SignIn
 end Pyle

@@ -242,9 +242,22 @@ row of `old`, lets `refreshDecision` decide, and carries the decision out:
   revoked family;
 * `revoke`: delete every token in the family and record the family as
   revoked, so nothing can be added to it afterwards;
-* `invalid`: nothing changes. -/
+* `invalid`: nothing changes.
+
+With `sessionTimeouts` (idle, absolute), a family tied to a session is only
+rotated while that session is within both timeouts, as `purgeSessions` judges
+them: a session past them has ended even if it has not been purged yet, and
+the token is `invalid`. -/
 def Store.rotateRefreshToken (s : Store) (old new : SecretHash) (clientId : String)
-    (now expires : Nat) : IO RefreshOutcome := s.atomically fun c => do
+    (now expires : Nat) (sessionTimeouts : Option (Nat × Nat) := none) : IO RefreshOutcome :=
+    s.atomically fun c => do
+  if let some (idle, absolute) := sessionTimeouts then
+    let ended ← queryOne c
+      "SELECT 1 FROM refresh_tokens t JOIN refresh_families f ON f.family = t.family \
+        JOIN sessions s ON s.id_hash = f.session_hash \
+        WHERE t.token_hash = ? AND (s.last_seen + ? < ? OR s.created + ? < ?)"
+      #[old, idle, now, absolute, now] (colInt · 0)
+    if ended.isSome then return .invalid
   let row ← queryOne c
     "SELECT family, client_id, user_id, scope, amr, auth_time, expires, used_at, \
       EXISTS (SELECT 1 FROM revoked_families r WHERE r.family = refresh_tokens.family), acr \

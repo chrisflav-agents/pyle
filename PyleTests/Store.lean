@@ -565,6 +565,26 @@ def oidcTests : IO Unit := withCtx fun ctx _ => do
     (← s.run fun c => query c
       "SELECT COUNT(*) FROM refresh_tokens WHERE family = ? AND used_at IS NULL"
       #[.blob family2] (colNat · 0)) #[0]
+  -- A family tied to a session rotates only while the session is live.
+  let sid ← Crypto.randomBytes 32
+  discard <| s.run fun c => exec c
+    "INSERT INTO sessions (id_hash, user_id, amr, factors, auth_time, created, last_seen, \
+      client_address, user_agent) VALUES (?, ?, '[]', '[]', 600, 600, 600, '', '')"
+    #[.blob (SecretHash.of sid).bytes, .int u.id.val]
+  let family3 ← Crypto.randomBytes 16
+  let t5 ← Crypto.randomBytes 32
+  s.startRefreshFamily (.of t5) { g with family := family3 } 600
+  s.addRefreshFamily family3 20000 (some (.of sid)) 600
+  check "a family whose session is past its idle timeout does not rotate"
+    (isInvalid (← s.rotateRefreshToken (.of t5) (.of (← Crypto.randomBytes 32)) "app" 800
+      20000 (some (100, 100000))))
+  check "nor one past its absolute timeout"
+    (isInvalid (← s.rotateRefreshToken (.of t5) (.of (← Crypto.randomBytes 32)) "app" 800
+      20000 (some (100000, 100))))
+  match ← s.rotateRefreshToken (.of t5) (.of (← Crypto.randomBytes 32)) "app" 650 20000
+      (some (100, 100)) with
+  | .rotated _ => check "while the session is live, it rotates" true
+  | _ => check "while the session is live, it rotates" false
   check "removing a client" (← s.removeClient "app")
   check "removes its tokens too" ((← s.run fun c =>
     query c "SELECT 1 FROM refresh_tokens WHERE client_id = ?" #[.text "app"] (colInt · 0)).isEmpty)

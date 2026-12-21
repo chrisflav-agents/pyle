@@ -354,6 +354,8 @@ def passkeyTests : IO Unit := withCtx fun ctx clock => do
   let log ← Audit.entries ctx.store
   check "and audited as possibly cloned"
     (log.any fun e => e.event == "sign-in" && containsStr e.detail "cloned")
+  check "in an entry of its own that names the account"
+    (log.any fun e => e.event == "credential-possibly-cloned" && e.userName == some "alice")
   k.counter.set 100
   -- Bad bodies.
   let notJson ← Server.route ctx (Req.mk' .post "/signin/webauthn/finish"
@@ -563,12 +565,83 @@ def signInRateLimitTests : IO Unit := withCtx fun ctx _ => do
   let other ← signInVia ctx k (client := "192.0.2.2")
   checkEq "another address is not affected" other.status.toCode 200
   check "the refusals are audited" ((← auditSummary ctx).contains ("sign-in", "refused"))
-  let codes ← (List.range 6).mapM fun i => do
+  let guess (client : String) (recovery : String := "AAAAA-AAAAA") : IO UInt16 := do
     let r ← postJson ctx "/signin/codes"
-      (Json.mkObj [("name", "frank"), ("totp", "123456"), ("recovery", "AAAAA-AAAAA")])
-      (client := s!"192.0.2.{10 + i}")
+      (Json.mkObj [("name", "frank"), ("totp", "123456"), ("recovery", recovery)])
+      (client := client)
     return r.status.toCode
-  checkEq "an account is limited across addresses" codes [401, 401, 401, 401, 429, 429]
+  let one ← (List.range 6).mapM fun _ => guess "192.0.2.10"
+  checkEq "one address trying one account is limited" one [401, 401, 401, 401, 429, 429]
+  let many ← (List.range 6).mapM fun i => guess s!"198.18.{i}.1"
+  checkEq "but cannot hold the account back from other addresses" many
+    [401, 401, 401, 401, 401, 401]
+  checkEq "nor can many addresses failing a first factor" (← guess "198.18.9.1") 401
+
+/-- The account's code key: every failed code sign-in counts, from every
+address, and while it waits an attempt fails as a wrong password does. -/
+def codesAccountLimitTests : IO Unit :=
+    withSignInCtx (fun c => { c with allowPasswords := true }) fun ctx clock => do
+  group "signin: code sign-ins per account"
+  let ivy ← ctx.store.addUser "ivy" [] 1
+  let secret ← giveTotp ctx ivy
+  ctx.store.setPassword ivy.id (← Factor.Password.hash "correct horse battery") 1
+  let codes ← Factor.RecoveryCode.generate
+  ctx.store.setRecoveryCodes ivy.id .empty
+    (codes.map (Factor.RecoveryCode.digest (SignIn.Secrets.recoveryKey ctx.rootKey)))
+  let fresh : IO Ctx := return { ctx with limiter := ← RateLimiter.new }
+  let codesIn (ctx : Ctx) (fields : List (String × Json)) (client : String) : IO Reply :=
+    postJson ctx "/signin/codes" (Json.mkObj ([("name", Json.str "ivy")] ++ fields))
+      (client := client)
+  let pw := Json.str "correct horse battery"
+  let shape (r : Reply) := (r.status.toCode, r.bodyText, r.contentType, r.headers)
+  let p := ctx.limiter.policy
+  -- A right password with a wrong recovery code, again and again.
+  let c1 ← fresh
+  let mut rightPw := #[]
+  for i in [0:p.freeFailures + 2] do
+    rightPw := rightPw.push (← codesIn c1 [("password", pw), ("recovery", "AAAAA-AAAAA")]
+      s!"203.0.113.{i}")
+  let next ← codesIn c1 [("password", pw), ("recovery", "AAAAA-AAAAA")] "203.0.113.200"
+  let c2 ← fresh
+  let mut wrongPw := #[]
+  for i in [0:p.freeFailures + 2] do
+    wrongPw := wrongPw.push (← codesIn c2 [("password", "incorrect horse"),
+      ("recovery", "AAAAA-AAAAA")] s!"203.0.113.{i}")
+  let nextWrong ← codesIn c2 [("password", "incorrect horse"), ("recovery", "AAAAA-AAAAA")]
+    "203.0.113.200"
+  checkEq "a right password with a wrong recovery code is answered as a wrong password"
+    (rightPw.map shape) (wrongPw.map shape)
+  checkEq "and so is the next attempt" (shape next) (shape nextWrong)
+  checkEq "which is a 401" next.status.toCode 401
+  check "without Retry-After" (next.header "Retry-After").isNone
+  -- Wrong passwords from many addresses reach the account's cap.
+  let c3 ← fresh
+  for i in [0:p.freeFailures + 8] do
+    let r ← codesIn c3 [("password", "incorrect horse"), ("totp", "000000")] s!"198.18.{i}.1"
+    checkEq s!"guess {i} is refused" r.status.toCode 401
+    clock.modify (· + p.codesMaxDelay - 1)
+  clock.modify (· + 1)
+  discard <| codesIn c3 [("password", "incorrect horse"), ("totp", "000000")] "198.18.100.1"
+  let t ← clock.get
+  clock.set (t + p.codesMaxDelay - 1)
+  let held ← codesIn c3 [("password", pw), ("totp", totpAt secret (← clock.get))] "2001:db8:1::1"
+  checkEq "then even the right factors from a new address fail" held.status.toCode 401
+  check "without Retry-After" (held.header "Retry-After").isNone
+  check "and nothing was used up" ((← lastSteps ctx ivy.id) == [none])
+  clock.set (t + p.codesMaxDelay)
+  let free ← codesIn c3 [("password", pw), ("totp", totpAt secret (← clock.get))] "2001:db8:1::1"
+  checkEq "until the account's capped delay has passed" free.status.toCode 200
+  -- One address alone cannot hold the account back beyond the cap.
+  let c4 ← fresh
+  let mut last := 0
+  for _ in [0:40] do
+    let r ← codesIn c4 [("password", "incorrect horse"), ("totp", "000000")] "192.0.2.66"
+    if r.status.toCode == 429 then
+      clock.modify (· + ((r.header "Retry-After").bind (·.toNat?)).getD 1)
+    else last ← clock.get
+  clock.set (last + p.codesMaxDelay)
+  let owner ← codesIn c4 [("password", pw), ("totp", totpAt secret (← clock.get))] "2001:db8:2::1"
+  checkEq "one address cannot keep the owner out past the cap" owner.status.toCode 200
 
 /-- Step-up, `max_age` and `acr=phr`. -/
 def stepUpTests : IO Unit := withCtx fun ctx clock => do
@@ -759,35 +832,98 @@ def concludeTests : IO Unit := withCtx fun ctx _ => do
 /-- Begin endpoints are limited by pending challenges. -/
 def beginLimitTests : IO Unit := withCtx fun ctx _ => do
   group "signin: pending challenges are capped"
+  let named := Json.mkObj [("name", "x")]
   let mut codes := #[]
   for _ in [0:SignIn.maxPendingPerClient + 1] do
-    codes := codes.push (← postJson ctx "/signin/webauthn/begin" emptyObj
+    codes := codes.push (← postJson ctx "/signin/webauthn/begin" named
       (client := "192.0.2.77")).status.toCode
   checkEq "an address may have twenty challenges pending"
     (codes.toList.take SignIn.maxPendingPerClient |>.all (· == 200), codes.back?)
     (true, some 429)
-  let named ← postJson ctx "/signin/webauthn/begin" (Json.mkObj [("name", "x")])
-    (client := "192.0.2.77")
-  checkEq "named begins count too" named.status.toCode 429
   let url ← SignIn.createInvitation ctx.store ctx.config.issuer "quinn" [] 3600 (← ctx.clock)
   let inv ← postJson ctx ((url.drop ctx.config.issuer.length).toString ++ "/begin") emptyObj
     (client := "192.0.2.77")
-  checkEq "and invitation begins" inv.status.toCode 429
+  checkEq "invitation begins count too" inv.status.toCode 429
+  let pending ← ctx.store.run fun c => Store.queryOne c "SELECT COUNT(*) FROM challenges" #[]
+    (Store.colNat · 0)
+  let anon ← postJson ctx "/signin/webauthn/begin" emptyObj (client := "192.0.2.77")
+  checkEq "a passkey begin is not refused" anon.status.toCode 200
+  checkEq "since it stores nothing"
+    (← ctx.store.run fun c => Store.queryOne c "SELECT COUNT(*) FROM challenges" #[] (Store.colNat · 0))
+    pending
   let v6a ← (List.range SignIn.maxPendingPerClient).mapM fun i =>
-    postJson ctx "/signin/webauthn/begin" emptyObj (client := s!"2001:db8::{i + 1}")
+    postJson ctx "/signin/webauthn/begin" named (client := s!"2001:db8::{i + 1}")
   check "an IPv6 /64 counts as one address" (v6a.all (·.status.toCode == 200))
   checkEq "so another host in it is refused"
-    (← postJson ctx "/signin/webauthn/begin" emptyObj (client := "2001:db8::ffff")).status.toCode
+    (← postJson ctx "/signin/webauthn/begin" named (client := "2001:db8::ffff")).status.toCode
     429
-  let other ← postJson ctx "/signin/webauthn/begin" emptyObj (client := "192.0.2.78")
+  checkEq "an IPv4 address written as IPv4-mapped counts as itself"
+    (← postJson ctx "/signin/webauthn/begin" named (client := "::ffff:192.0.2.77")).status.toCode
+    429
+  let other ← postJson ctx "/signin/webauthn/begin" named (client := "192.0.2.78")
   checkEq "another address is not affected" other.status.toCode 200
+  -- A network's /64s, or a /24's addresses, share a cap.
+  let caps : Store.PendingCaps := { perClient := 2, perNetwork := 3, total := 1000 }
+  let begin (addr : String) : IO UInt16 := do
+    match ← SignIn.newChallenge ctx (Req.mk' .post "/" (clientAddress := addr)) .authenticate
+        none (caps := caps) with
+    | .ok _ => return 200
+    | .error rep => return rep.status.toCode
+  let inNet ← ["2001:db8:5:1::1", "2001:db8:5:2::1", "2001:db8:5:3::1", "2001:db8:5:4::1"].mapM
+    begin
+  checkEq "a /48 may have only so many pending across its /64s" inNet [200, 200, 200, 429]
+  checkEq "another /48 is not affected" (← begin "2001:db8:6:1::1") 200
+  let inV4 ← ["198.51.100.1", "198.51.100.2", "198.51.100.3", "198.51.100.4"].mapM begin
+  checkEq "nor may an IPv4 /24 across its addresses" inV4 [200, 200, 200, 429]
   match ← SignIn.newChallenge ctx (Req.mk' .post "/" (clientAddress := "192.0.2.79"))
-      .authenticate none (total := 10) with
+      .authenticate none (caps := { SignIn.challengeCaps with total := 10 }) with
   | .error rep => checkEq "a full table answers 503" rep.status.toCode 503
   | .ok _ => check "a full table answers 503" false
 
+/-- The discoverable sign-in's challenge is not stored, and is answered at
+most once. -/
+def selfContainedTests : IO Unit := withCtx fun ctx clock => do
+  group "signin: self-contained challenges"
+  let u ← ctx.store.addUser "sol" [] 1
+  let k ← SoftKey.new
+  enrol ctx u k
+  let b ← postJson ctx "/signin/webauthn/begin" emptyObj
+  let opts := replyJson b
+  let first ← k.assert opts
+  let again ← k.assert opts
+  let finish (cred : Json) : IO UInt16 := do
+    return (← postJson ctx "/signin/webauthn/finish" (Json.mkObj [("credential", cred)])).status.toCode
+  checkEq "a challenge is answered once" (← finish first) 200
+  checkEq "and not a second time, even by a fresh assertion" (← finish again) 401
+  let some used := (opts.getObjValAs? String "challenge").toOption.bind Base64Url.decode
+    | check "a challenge" false
+  check "naming it for another purpose does not undo its use"
+    ((← ctx.store.consumeChallenge used .stepUp (← clock.get)).isNone &&
+      !(← ctx.store.spendChallenge used ((← clock.get) + 60)))
+  let some ch := (opts.getObjValAs? String "challenge").toOption.bind Base64Url.decode
+    | check "a challenge" false
+  let forged := ch.set! 30 (ch.get! 30 ^^^ 1)
+  check "a challenge pyle did not issue is not accepted"
+    (SignIn.Secrets.openSelfContained ctx.rootKey forged).isNone
+  check "one it did is" ((SignIn.Secrets.openSelfContained ctx.rootKey ch).isSome)
+  let late ← k.assert (replyJson (← postJson ctx "/signin/webauthn/begin" emptyObj))
+  clock.modify (· + SignIn.challengeSeconds + 1)
+  checkEq "an expired one is refused" (← finish late) 401
+
+/-- Addresses as limits see them. -/
+def addressTests : IO Unit := do
+  group "signin: client addresses"
+  checkEq "an IPv4-mapped address is the IPv4 address" (normaliseAddress "::ffff:192.0.2.1")
+    "192.0.2.1"
+  checkEq "in either spelling" (addressPrefix "::ffff:c000:0201") "192.0.2.1"
+  checkEq "other IPv6 addresses stay" (normaliseAddress "2001:db8::1") "2001:db8::1"
+  checkEq "an IPv6 network is its /48" (networkPrefix "2001:db8:1:2::3") "8193:3512:1::/48"
+  checkEq "an IPv4 network is its /24" (networkPrefix "::ffff:192.0.2.9") "192.0.2.0/24"
+
 /-- The sign-in tests. -/
 def signInTests : IO Unit := do
+  addressTests
+  selfContainedTests
   returnTests
   passkeyTests
   syncedTests
@@ -795,6 +931,7 @@ def signInTests : IO Unit := do
   codeTests
   passwordsOffTests
   signInRateLimitTests
+  codesAccountLimitTests
   stepUpTests
   redirectTests
   establishTests

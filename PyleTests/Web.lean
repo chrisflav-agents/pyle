@@ -261,6 +261,14 @@ def invitationTests : IO Unit := withCtx fun ctx clock => do
   checkEq "a credential without user verification is refused" r1.status.toCode 400
   check "the invitation is still good"
     ((← ctx.store.findInvitation (.of ((Base64Url.decode token).getD .empty)) now).isSome)
+  -- A challenge belongs to the invitation it was begun for.
+  let otherUrl ← SignIn.createInvitation ctx.store ctx.config.issuer "other" [] 3600 now
+  let otherPath := (otherUrl.drop ctx.config.issuer.length).toString
+  let ob ← postJson ctx (otherPath ++ "/begin") emptyObj
+  let crossed ← postJson { ctx with limiter := ← RateLimiter.new } (path ++ "/finish")
+    (Json.mkObj [("credential", ← (← SoftKey.new).create (replyJson ob))])
+  checkEq "another invitation's challenge is refused" crossed.status.toCode 400
+  check "and no account is made with it" ((← ctx.store.findUserByName "newbie").isNone)
   -- A passkey.
   let k ← SoftKey.new (backupEligible := true)
   let b2 ← postJson ctx (path ++ "/begin") emptyObj

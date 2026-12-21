@@ -200,22 +200,35 @@ def Store.addUser (s : Store) (name : String) (groups : List String) (now : Nat)
       | throw (.userError "store: the new user was not returned")
     return u
 
+/-- What changing an account's contact details came to. -/
+inductive ContactChange where
+  /-- They were changed: the account before and after. -/
+  | changed (before after : User)
+  /-- There is no such account. -/
+  | missing
+  /-- The email address is another account's; why, to show. -/
+  | taken (why : String)
+
 /-- Change an account's email address and display name together: for each,
 `none` leaves it, `some none` clears it and `some (some v)` sets it.  Both new
 values are checked (`normalizeEmail`, `normalizeDisplayName`, the address not
 another account's) before either is written, and both are written in one
-transaction, so a bad one changes nothing.  The account before and after, or
-`none` if there is no such account. -/
-def Store.setUserContact (s : Store) (id : UserId)
-    (email displayName : Option (Option String) := none) : IO (Option (User × User)) := do
+transaction, so a bad one changes nothing.  With `handle`, the account must
+still be the one with that WebAuthn user handle — the one that was looked up —
+and is `missing` otherwise.  Throws if a value is invalid. -/
+def Store.changeUserContact (s : Store) (id : UserId) (handle : Option ByteArray := none)
+    (email displayName : Option (Option String) := none) : IO ContactChange := do
   let (newEmail, newName) ← normalizeContact (email.getD none) (displayName.getD none)
   s.atomically fun c => do
     let some before ← queryOne c s!"SELECT {userColumns} FROM users WHERE id = ?" #[id]
         readUser
-      | return none
+      | return .missing
+    if let some h := handle then
+      if before.handle != h then return .missing
     if email.isSome then
       if let some e := newEmail then
-        if let some owner ← emailOwner c e (some id) then throw (emailTaken e owner)
+        if let some owner ← emailOwner c e (some id) then
+          return .taken (toString (emailTaken e owner))
       discard <| exec c "UPDATE users SET email = ? WHERE id = ?" #[Value.opt newEmail, id]
     if displayName.isSome then
       discard <| exec c "UPDATE users SET display_name = ? WHERE id = ?"
@@ -223,7 +236,16 @@ def Store.setUserContact (s : Store) (id : UserId)
     let some after ← queryOne c s!"SELECT {userColumns} FROM users WHERE id = ?" #[id]
         readUser
       | throw (.userError "store: the account was not read back")
-    return some (before, after)
+    return .changed before after
+
+/-- As `changeUserContact`, throwing if the address is another account's.
+The account before and after, or `none` if there is no such account. -/
+def Store.setUserContact (s : Store) (id : UserId)
+    (email displayName : Option (Option String) := none) : IO (Option (User × User)) := do
+  match ← s.changeUserContact id none email displayName with
+  | .changed before after => return some (before, after)
+  | .missing => return none
+  | .taken why => throw (.userError why)
 
 /-- Set or clear an account's email address (`setUserContact`).  Fails if the
 address is invalid or another account's.  Whether the account existed. -/
@@ -606,19 +628,33 @@ structure TotpLock where
 code is checked against, so this bounds the work one sign-in does. -/
 def maxTotpApps : Nat := 5
 
-/-- Add an authenticator app, unless the user has `maxTotpApps` already;
-`none` then.  The secret is sealed by `sealFor`, which is given the new row's
-id, so that the sealed secret can be bound to its row; the count, the row and
-its secret are written in one transaction.  `lastStep` is the step of the
-code that confirmed it, which is then used up.  `keyId` is the fingerprint of
-the root key `sealFor` seals under; the transaction refuses it if that is no
-longer the recorded one (`requireRootKeyIn`). -/
-def Store.addTotpApp (s : Store) (user : UserId) (name : String) (lastStep : Option Nat)
-    (now : Nat) (keyId : ByteArray) (sealFor : Int → IO ByteArray) : IO (Option TotpApp) :=
+/-- What adding an authenticator app came to. -/
+inductive TotpAddition where
+  /-- The app was stored. -/
+  | added (app : TotpApp)
+  /-- The user has `maxTotpApps` already. -/
+  | full
+  /-- One of the user's apps already has this secret. -/
+  | duplicate
+
+/-- Add an authenticator app, unless the user has `maxTotpApps` already, or
+`sameSecret` says one of their apps already holds the secret being added — so
+a secret pending set-up is stored at most once, however often its
+confirmation is sent.  The secret is sealed by `sealFor`, which is given the
+new row's id, so that the sealed secret can be bound to its row; the check,
+the count, the row and its secret are written in one transaction.  `lastStep`
+is the step of the code that confirmed it, which is then used up.  `keyId` is
+the fingerprint of the root key `sealFor` seals under; the transaction refuses
+it if that is no longer the recorded one (`requireRootKeyIn`). -/
+def Store.addTotpAppOnce (s : Store) (user : UserId) (name : String) (lastStep : Option Nat)
+    (now : Nat) (keyId : ByteArray) (sealFor : Int → IO ByteArray)
+    (sameSecret : TotpApp → Bool := fun _ => false) : IO TotpAddition :=
     s.atomically fun c => do
   requireRootKeyIn c keyId
-  let n ← queryOne c "SELECT COUNT(*) FROM totp_apps WHERE user_id = ?" #[user] (colNat · 0)
-  if n.getD 0 ≥ maxTotpApps then return none
+  let apps ← query c s!"SELECT {totpAppColumns} FROM totp_apps WHERE user_id = ?" #[user]
+    readTotpApp
+  if apps.any sameSecret then return .duplicate
+  if apps.size ≥ maxTotpApps then return .full
   let some id ← queryOne c
       "INSERT INTO totp_apps (user_id, name, secret, last_step, created) \
         VALUES (?, ?, X'', ?, ?) RETURNING id"
@@ -626,7 +662,15 @@ def Store.addTotpApp (s : Store) (user : UserId) (name : String) (lastStep : Opt
     | throw (.userError "store: the new authenticator app was not returned")
   let sealedSecret ← sealFor id
   discard <| exec c "UPDATE totp_apps SET secret = ? WHERE id = ?" #[sealedSecret, id]
-  return some { id, user, name, sealedSecret, lastStep, created := now, lastUsed := none }
+  return .added { id, user, name, sealedSecret, lastStep, created := now, lastUsed := none }
+
+/-- Add an authenticator app, unless the user has `maxTotpApps` already;
+`none` then.  As `addTotpAppOnce`, without the check for a stored secret. -/
+def Store.addTotpApp (s : Store) (user : UserId) (name : String) (lastStep : Option Nat)
+    (now : Nat) (keyId : ByteArray) (sealFor : Int → IO ByteArray) : IO (Option TotpApp) := do
+  match ← s.addTotpAppOnce user name lastStep now keyId sealFor with
+  | .added app => return some app
+  | _ => return none
 
 /-- A user's authenticator apps, oldest first. -/
 def Store.listTotpApps (s : Store) (user : UserId) : IO (Array TotpApp) := s.run fun c =>

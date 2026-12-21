@@ -298,15 +298,12 @@ def setContact : Handler := fun ctx r => withAdministrator ctx r .userChanged fu
     if let .error why := normalizeEmail e then return badRequest why
   if let some (some n) := name then
     if let .error why := normalizeDisplayName n then return badRequest why
-  let res : Except String (Option (User × User)) ←
-    tryCatch (Except.ok <$> ctx.store.setUserContact u.id email name)
-      (fun e => pure (.error (toString e)))
-  match res with
-  | .error why =>
+  match ← ctx.store.changeUserContact u.id (some u.handle) email name with
+  | .taken why =>
     audit ctx r admin .userChanged .refused s!"account {u.name}: email address taken"
     return Reply.error .conflict "email_taken" why
-  | .ok none => return noSuchAccount
-  | .ok (some (before, after)) =>
+  | .missing => return noSuchAccount
+  | .changed before after =>
     for d in Audit.contactChanges before after do
       audit ctx r admin .userChanged .success s!"account {u.name}: {d}"
     return .json (userJson after)
@@ -320,9 +317,14 @@ inductive Outcome (α : Type) where
   /-- It would leave no enabled administrator, and was not made. -/
   | lastAdministrator
 
-/-- The account with this id, on a connection. -/
-def accountIn (c : SQLite) (id : UserId) : IO (Option User) :=
-  queryOne c s!"SELECT {userColumns} FROM users WHERE id = ?" #[id] readUser
+/-- The account `u` as it is now, on a connection: by its id, and only if
+that id still belongs to the same account — the one with `u`'s WebAuthn user
+handle, which is random and never given to another.  An account looked up
+before a transaction may have been removed, and its id given to a new one,
+by the time the transaction runs. -/
+def accountIn (c : SQLite) (u : User) : IO (Option User) :=
+  queryOne c s!"SELECT {userColumns} FROM users WHERE id = ? AND handle = ?" #[u.id, u.handle]
+    readUser
 
 /-- `POST /admin/users/groups`: replace an account's groups.  Taking the last
 enabled administrator out of `adminGroup` is refused. -/
@@ -335,7 +337,7 @@ def setGroups : Handler := fun ctx r => withAdministrator ctx r .userChanged fun
   let group := ctx.config.adminGroup
   let now ← ctx.clock
   let out ← ctx.store.atomically fun c => do
-    let some cur ← accountIn c u.id | return Outcome.missing
+    let some cur ← accountIn c u | return Outcome.missing
     if cur.groups.contains group && !groups.contains group &&
         !(← leavesAnotherAdministrator c group ctx.config.allowPasswords u.id) then
       auditIn c now r admin .userChanged .refused
@@ -360,6 +362,7 @@ def disable : Handler := fun ctx r => withAdministrator ctx r .userChanged fun s
   let group := ctx.config.adminGroup
   let now ← ctx.clock
   let out ← ctx.store.atomically fun c => do
+    if (← accountIn c u).isNone then return Outcome.missing
     unless ← leavesAnotherAdministrator c group ctx.config.allowPasswords u.id do
       auditIn c now r admin .userChanged .refused
         s!"account {u.name}: disabling it would leave no administrator"
@@ -380,6 +383,7 @@ def enable : Handler := fun ctx r => withAdministrator ctx r .userChanged fun _ 
     | .error rep => return rep
   let now ← ctx.clock
   let found ← ctx.store.atomically fun c => do
+    if (← accountIn c u).isNone then return false
     let some _ ← setUserDisabledIn c u.id false now | return false
     auditIn c now r admin .userChanged .success s!"account {u.name}: enabled"
     return true
@@ -393,9 +397,11 @@ def revoke : Handler := fun ctx r => withAdministrator ctx r .sessionsRevoked fu
     | .error rep => return rep
   let now ← ctx.clock
   let rev ← ctx.store.atomically fun c => do
+    if (← accountIn c u).isNone then return none
     let rev ← endAccessIn c (some u.id) now
     auditIn c now r admin .sessionsRevoked .success s!"account {u.name}: {revocationDetail rev}"
-    return rev
+    return some rev
+  let some rev := rev | return noSuchAccount
   return forSelf s u (.json (revocationJson rev))
 
 /-- `POST /admin/users/sessions/end`: end one of an account's sessions by its
@@ -424,6 +430,7 @@ def remove : Handler := fun ctx r => withAdministrator ctx r .userRemoved fun s 
   let group := ctx.config.adminGroup
   let now ← ctx.clock
   let out ← ctx.store.atomically fun c => do
+    if (← accountIn c u).isNone then return Outcome.missing
     unless ← leavesAnotherAdministrator c group ctx.config.allowPasswords u.id do
       auditIn c now r admin .userRemoved .refused
         s!"account {u.name}: removing it would leave no administrator"
@@ -581,14 +588,13 @@ def updateClient : Handler := fun ctx r =>
   | .ok true =>
     let some after ← ctx.store.findClient id | return noSuchClient
     let afterGroups := ((← ctx.store.clientSettings id).getD {}).requiredGroups
+    let uriChanges (what : String) (before now : List String) : List String :=
+      (now.filter (!before.contains ·)).map (s!"{what} added: {·}") ++
+        (before.filter (!now.contains ·)).map (s!"{what} removed: {·}")
     let changes :=
       (if c.name != after.name then [s!"name: \"{c.name}\" -> \"{after.name}\""] else []) ++
-      (if c.redirectUris != after.redirectUris then
-        [s!"redirect URIs: {showList c.redirectUris " "} -> {showList after.redirectUris " "}"]
-        else []) ++
-      (if settings.postLogoutRedirectUris != postLogout then
-        [s!"post-logout URIs: {showList settings.postLogoutRedirectUris " "} -> \
-          {showList postLogout " "}"] else []) ++
+      uriChanges "redirect URI" c.redirectUris after.redirectUris ++
+      uriChanges "post-logout URI" settings.postLogoutRedirectUris postLogout ++
       (if c.scopes != after.scopes then
         [s!"scopes: {showList c.scopes " "} -> {showList after.scopes " "}"] else []) ++
       (if settings.minAcr != minAcr then
@@ -596,8 +602,10 @@ def updateClient : Handler := fun ctx r =>
       (if settings.requiredGroups != afterGroups then
         [s!"required groups: {showList settings.requiredGroups " "} -> \
           {showList afterGroups " "}"] else [])
-    unless changes.isEmpty do
-      audit ctx r admin .clientChanged .success s!"client {id}: {"; ".intercalate changes}"
+    -- One entry per change, so that no change is cut off by the length of
+    -- another.
+    for change in changes do
+      audit ctx r admin .clientChanged .success s!"client {id}: {change}"
     return .noContent
 
 /-- `POST /admin/clients/remove`: remove a client and its codes and tokens,

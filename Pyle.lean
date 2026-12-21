@@ -19,6 +19,7 @@ import Pyle.Http.Body
 import Pyle.Http.Security
 import Pyle.Http.RateLimit
 import Pyle.Http.Router
+import Pyle.Text
 import Pyle.Session.Session
 import Pyle.Session.Policy
 import Pyle.Store.SignIn

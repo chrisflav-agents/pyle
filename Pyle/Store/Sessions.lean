@@ -160,6 +160,11 @@ def Store.addChallenge (s : Store) (ch : Challenge) : IO Unit := s.run fun c => 
     #[ch.value, ch.purpose.toString, Value.opt ch.user, ch.expires, ch.kind,
       Value.opt ch.userHandle]
 
+/-- The `purpose` of a row that records a self-contained challenge as
+spent (`Store.spendChallenge`); no challenge is issued for it, and
+`consumeChallenge` neither accepts nor deletes such a row. -/
+def spentPurpose : String := "spent"
+
 /-- A challenge row as `consumeChallenge` deletes it: the stored purpose, the
 user it was issued to, and its expiry. -/
 structure ChallengeRow where
@@ -199,11 +204,12 @@ def Challenge.admits (ch : Challenge) (user : UserId) : Bool :=
 `purpose`, and not expired at `now`.  A challenge that exists but fails the
 purpose or expiry test is deleted all the same — the first attempt that names
 a challenge uses it up, whatever happens next.  The test is
-`challengeDecision`. -/
+`challengeDecision`.  A row marking a self-contained challenge spent is left
+alone. -/
 def Store.consumeChallenge (s : Store) (value : ByteArray) (purpose : ChallengePurpose)
     (now : Nat) : IO (Option Challenge) := s.run fun c => do
   let row ← queryOne c
-    "DELETE FROM challenges WHERE challenge = ? \
+    s!"DELETE FROM challenges WHERE challenge = ? AND purpose != '{spentPurpose}' \
       RETURNING purpose, user_id, expires, kind, user_handle"
     #[value] fun st => do
       return { purpose := ← colText st 0, user := ← colOpt colInt st 1,

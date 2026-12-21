@@ -200,6 +200,10 @@ def totpTests : IO Unit := withCtx fun ctx clock => do
   checkEq "another user cannot store it" stolen.status.toCode 400
   let (ok, _) ← confirmApp ctx id b now
   checkEq "the right code stores it" ok.status.toCode 201
+  let again ← postJson ctx "/account/totp/confirm"
+    (Json.mkObj [("pending", pending), ("code", totpAt secret (now + 30))]) (some id)
+  checkEq "the same set-up cannot be confirmed twice" (again.status.toCode, errorOf again)
+    (409, "already_confirmed")
   let apps ← ctx.store.listTotpApps u.id
   checkEq "as one app, named as begin was told" (apps.toList.map (·.name)) ["phone"]
   let some a := apps[0]? | check "the app" false

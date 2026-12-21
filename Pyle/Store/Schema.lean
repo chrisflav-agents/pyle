@@ -434,10 +434,33 @@ def migration11 : Migration where
     "ALTER TABLE clients ADD COLUMN declared INTEGER NOT NULL DEFAULT 0"
   ]
 
+/-- Wider limits on what a client may leave pending:
+
+* `challenges.client_network` is the network the client that asked for a
+  challenge is in (`Http.networkPrefix`: an IPv6 /48, an IPv4 /24), so that
+  pending challenges can be capped per network as well as per client;
+* `device_codes.client_address` and `client_network` are the same for a
+  device authorization, so that pending ones can be capped per client and per
+  network.
+
+Rows written before this migration have neither, and count only towards the
+overall caps until they expire. -/
+def migration12 : Migration where
+  version := 12
+  description := "networks of pending challenges and device codes"
+  statements := [
+    "ALTER TABLE challenges ADD COLUMN client_network TEXT",
+    "CREATE INDEX challenges_network ON challenges(client_network)",
+    "ALTER TABLE device_codes ADD COLUMN client_address TEXT",
+    "ALTER TABLE device_codes ADD COLUMN client_network TEXT",
+    "CREATE INDEX device_codes_client ON device_codes(client_address)",
+    "CREATE INDEX device_codes_network ON device_codes(client_network)"
+  ]
+
 /-- Every migration, in order.  Append only. -/
 def migrations : List Migration :=
   [migration1, migration2, migration3, migration4, migration5, migration6, migration7,
-   migration8, migration9, migration10, migration11]
+   migration8, migration9, migration10, migration11, migration12]
 
 /-- The version a fully migrated database is at. -/
 def schemaVersion : Nat := (migrations.map (·.version)).foldl max 0

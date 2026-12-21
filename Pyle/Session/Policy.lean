@@ -513,7 +513,12 @@ structure CheckedAssertion where
 /-- Check a WebAuthn assertion for a ceremony begun with `purpose`.
 
 The challenge is read from the client data and consumed first, so the first
-attempt that names it uses it up whatever happens next (§2.1).  If the
+attempt that names it uses it up whatever happens next (§2.1).  A
+self-contained challenge (`Secrets.selfContainedChallenge`, the discoverable
+sign-in's) is not stored: it is checked by its HMAC and expiry, and spent
+(`Store.spendChallenge`) by the first attempt that names a registered
+credential, whatever happens next; an attempt naming no credential stores
+nothing.  If the
 challenge was issued to a user, the credential must be theirs and among their
 credentials (the `allowCredentials` of that ceremony); if it was not — the
 discoverable flow — the browser must return the user handle.  On success the
@@ -524,9 +529,20 @@ def checkAssertion (ctx : Ctx) (purpose : ChallengePurpose) (r : WebAuthn.Assert
     IO (Except AssertionRefusal CheckedAssertion) := do
   let some challenge := challengeOf r.clientDataJSON | return .error .malformed
   let now ← ctx.clock
-  let some ch ← ctx.store.consumeChallenge challenge purpose now
-    | return .error .unknownChallenge
+  let selfContained := if purpose == .authenticate then
+    SignIn.Secrets.openSelfContained ctx.rootKey challenge else none
+  let ch : Store.Challenge ← match selfContained with
+    | some expires =>
+      unless now < expires do return .error .unknownChallenge
+      pure { value := challenge, purpose, user := none, expires }
+    | none =>
+      let some ch ← ctx.store.consumeChallenge challenge purpose now
+        | return .error .unknownChallenge
+      pure ch
   let some cred ← ctx.store.findCredential r.credentialId | return .error .unknownCredential
+  if selfContained.isSome then
+    unless ← ctx.store.spendChallenge challenge ch.expires do
+      return .error .unknownChallenge
   unless ch.admits cred.user do return .error .wrongUser
   let some user ← ctx.store.findUser cred.user | return .error .unknownCredential
   if user.disabled then return .error .disabled
@@ -625,6 +641,23 @@ takes as long as a real check (§7). -/
 def decoyPasswordHash : String :=
   "$argon2id$v=19$m=65536,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$" ++ String.ofList (List.replicate 43 'A')
 
+/-- How many decoy hashes (`decoyVerify`) may run at once. -/
+def maxDecoyHashes : Nat := 4
+
+/-- How many decoy hashes are running. -/
+initialize decoysRunning : IO.Ref Nat ← IO.mkRef 0
+
+/-- Hash a password against `decoyPasswordHash`, so that a name without a
+password takes about as long as one with — unless `maxDecoyHashes` are
+running already: each costs an Argon2id's memory and time, and names that
+do not exist cost the one asking nothing to make up. -/
+def decoyVerify (password : String) : IO Unit := do
+  let admitted ← decoysRunning.modifyGet fun n =>
+    if n < maxDecoyHashes then (true, n + 1) else (false, n)
+  unless admitted do return
+  try discard <| Factor.Password.verify decoyPasswordHash password
+  finally decoysRunning.modify (· - 1)
+
 /-- Check a password for a user, if passwords are enabled and they have
 one.  Without one, the password is still hashed (against
 `decoyPasswordHash`), so the time taken does not say which accounts have a
@@ -635,8 +668,8 @@ def checkPassword (ctx : Ctx) (user : Option UserId) (password : String) :
   let phc ← match user with
     | some u => ctx.store.findPassword u
     | none => pure none
-  let some u := user | discard <| Factor.Password.verify decoyPasswordHash password; return none
-  let some phc := phc | discard <| Factor.Password.verify decoyPasswordHash password; return none
+  let some u := user | decoyVerify password; return none
+  let some phc := phc | decoyVerify password; return none
   if ← Factor.Password.verify phc password then
     return some ⟨u, .password, false, false, "password"⟩
   return none

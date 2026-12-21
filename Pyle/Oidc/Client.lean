@@ -25,12 +25,14 @@ namespace Oidc
 open Http
 open Store
 
-/-- Check what a client is registered or changed with: at least one redirect
-URI, each of them and each post-logout address acceptable
-(`validRedirectUri`), and scopes that include `openid` and are all ones pyle
-knows (`scopesSupported`).  Throws the reason. -/
-def checkClient (redirectUris postLogout scopes : List String) : IO Unit := do
-  if let some why := clientProblem redirectUris postLogout scopes then throw (.userError why)
+/-- Check what a client is registered or changed with (`clientProblem`): a
+name of bounded length, at least one redirect URI, each of them and each
+post-logout address acceptable (`validRedirectUri`), and scopes that include
+`openid` and are all ones pyle knows (`scopesSupported`).  Throws the
+reason. -/
+def checkClient (name : String) (redirectUris postLogout scopes : List String) : IO Unit := do
+  if let some why := clientProblem name redirectUris postLogout scopes then
+    throw (.userError why)
 
 /-- Whether a client admits an account in `groups`: always, when it requires
 no group, and otherwise when the account is in at least one of those it
@@ -56,7 +58,7 @@ def newClient (id name : String) (redirectUris scopes : List String) (isPublic :
   unless validClientId id do
     throw (.userError s!"'{id}' is not a valid client id (letters, digits, '-', '_', '.')")
   let scopes := if scopes.isEmpty then defaultScopes else scopes
-  checkClient redirectUris settings.postLogoutRedirectUris scopes
+  checkClient name redirectUris settings.postLogoutRedirectUris scopes
   unless settings.idTokenAlg == "ES256" || settings.idTokenAlg == "RS256" do
     throw (.userError "ID tokens are signed with ES256 or RS256")
   discard <| checkRequiredGroups settings.requiredGroups
@@ -126,7 +128,7 @@ algorithm stay, and so do the grants it holds: a scope taken away still
 reaches refresh-token families granted before.  Whether the client exists. -/
 def updateClient (store : Store) (id name : String)
     (redirectUris scopes postLogout : List String) (minAcr : Acr) : IO Bool := do
-  checkClient redirectUris postLogout scopes
+  checkClient name redirectUris postLogout scopes
   store.updateClient id name redirectUris scopes postLogout minAcr
 
 /-- Set the groups a client requires (`ClientSettings.requiredGroups`), the

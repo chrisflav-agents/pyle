@@ -37,7 +37,24 @@ forgets failures, so under a flood the limiter becomes more lenient, never
 stuck.
 
 **Addresses.**  An IPv6 client is keyed by its /64, since one host is usually
-given a whole /64 and could otherwise rotate through it.
+given a whole /64 and could otherwise rotate through it; an IPv4 address
+written as an IPv4-mapped IPv6 one is keyed as the IPv4 address.
+
+**Who can slow an account down.**  An account's own key counts failures
+from every address, so whoever can make it fail can make its owner wait; its
+delay is capped at `accountMaxDelay`.  Where anyone may try an account —
+signing in with codes — an attempt counts against the account per address
+(`Key.accountAt`) and against the address, which back off up to `maxDelay`;
+and every failed attempt, whichever factor failed, counts against the
+account's code key (`Key.codes`) from every address.  That key is never
+answered with `429`: while it must wait, an attempt is failed as a wrong
+password would be, without its factors deciding anything, so the answer is
+the same whether or not a password was right.  Its delay is capped at
+`codesMaxDelay` and only evaluated attempts count towards it, so one address
+— held back by its own keys — cannot keep the owner out for longer than that
+after its last evaluated attempt.  The trade-off: many addresses together can
+keep an account's code sign-in failing, in exchange for one evaluated guess
+per `codesMaxDelay` against its password at most; a passkey is not affected.
 
 The state is in memory.  A restart forgets it, which costs an attacker a
 restart they cannot cause; and a factor that can be guessed (TOTP) also has a
@@ -55,6 +72,14 @@ structure Policy where
   baseDelay : Nat := 1
   /-- The longest delay, in seconds. -/
   maxDelay : Nat := 900
+  /-- The longest delay of an account's own key (`Key.account`), in seconds:
+  shorter than `maxDelay`, since failures from anywhere count towards it, and
+  the account's owner must not be kept out for long by them. -/
+  accountMaxDelay : Nat := 60
+  /-- The longest delay of an account's code key (`Key.codes`), in seconds:
+  how long failures from anywhere can keep its code sign-in failing, and so
+  how often its password can be tried once they have run past the free ones. -/
+  codesMaxDelay : Nat := 60
   /-- Seconds without a failure after which a key is forgotten. -/
   forgetAfter : Nat := 3600
   /-- The most keys remembered at once. -/
@@ -81,11 +106,16 @@ def Policy.delay (p : Policy) (e : Entry) : Nat :=
   if e.failures ≤ p.freeFailures then 0
   else min p.maxDelay (p.baseDelay * 2 ^ (min 32 (e.failures - p.freeFailures - 1)))
 
+/-- How many seconds from `now` a key with entry `e` must still wait, or zero,
+the delay capped at `cap`.  A forgotten entry waits for nothing. -/
+def Policy.waitCapped (p : Policy) (e : Entry) (now cap : Nat) : Nat :=
+  if e.lastFailure + p.forgetAfter ≤ now then 0
+  else (e.lastFailure + min cap (p.delay e)) - now
+
 /-- How many seconds from `now` a key with entry `e` must still wait, or zero.
 A forgotten entry waits for nothing. -/
 def Policy.wait (p : Policy) (e : Entry) (now : Nat) : Nat :=
-  if e.lastFailure + p.forgetAfter ≤ now then 0
-  else (e.lastFailure + p.delay e) - now
+  p.waitCapped e now p.maxDelay
 
 /-- A limiter key: 16 bytes of a SHA-256, as two words. -/
 structure Key where
@@ -102,14 +132,46 @@ def Key.ofName (tag name : String) : Key :=
     (List.range 8).foldl (fun acc i => (acc <<< 8) ||| (d.get! (off + i)).toUInt64) 0
   { hi := word 0, lo := word 8 }
 
+/-- A client address as limits see it: an IPv4 address written as an
+IPv4-mapped IPv6 one (`::ffff:192.0.2.1`, as a proxy listening on IPv6 may
+write it) is the IPv4 address it maps, so that one client is counted under
+one key however it is written. -/
+def normaliseAddress (address : String) : String :=
+  match Std.Net.IPv6Addr.ofString address with
+  | some a =>
+    let s := a.segments
+    if (List.range 5).all (s[·]!.toNat == 0) && s[5].toNat == 0xffff then
+      let hi := s[6].toNat
+      let lo := s[7].toNat
+      s!"{hi / 256}.{hi % 256}.{lo / 256}.{lo % 256}"
+    else address
+  | none => address
+
 /-- The part of a client address a limit applies to: an IPv6 address's /64,
-anything else as it is. -/
+anything else as it is (`normaliseAddress` first). -/
 def addressPrefix (address : String) : String :=
+  let address := normaliseAddress address
   match Std.Net.IPv6Addr.ofString address with
   | some a =>
     let s := a.segments
     s!"{s[0].toNat}:{s[1].toNat}:{s[2].toNat}:{s[3].toNat}::/64"
   | none => address
+
+/-- The network a client address is in, for limits wider than one client's:
+an IPv6 address's /48 — a site is commonly given one, and with it many /64s —
+and an IPv4 address's /24; anything else as it is (`normaliseAddress`
+first). -/
+def networkPrefix (address : String) : String :=
+  let address := normaliseAddress address
+  match Std.Net.IPv6Addr.ofString address with
+  | some a =>
+    let s := a.segments
+    s!"{s[0].toNat}:{s[1].toNat}:{s[2].toNat}::/48"
+  | none => match Std.Net.IPv4Addr.ofString address with
+    | some a =>
+      let o := a.octets
+      s!"{o[0].toNat}.{o[1].toNat}.{o[2].toNat}.0/24"
+    | none => address
 
 /-- The key for an account name, normalised: trimmed and lower-cased, so that
 `Alice ` and `alice` share a count.  The count exists whether or not the
@@ -118,6 +180,18 @@ def Key.account (name : String) : Key := ofName "account" name.trimAscii.toStrin
 
 /-- The key for a client address. -/
 def Key.client (address : String) : Key := ofName "client" (addressPrefix address)
+
+/-- The key for an account name tried from one client address (an IPv6
+client's /64): what one address does to one account, counted apart from what
+others do to it, so that no address can slow down the account for the
+others. -/
+def Key.accountAt (name address : String) : Key :=
+  ofName "account-at" (name.trimAscii.toString.toLower ++ " " ++ addressPrefix address)
+
+/-- The key for the code sign-ins of an account name, from every address:
+every failed one counts, whichever factor failed.  Only `/signin/codes`
+consults it, and never answers it with `429` (see the module docs). -/
+def Key.codes (name : String) : Key := ofName "codes" name.trimAscii.toString.toLower
 
 /-- The keys a request counts against.  The account is optional because some
 endpoints check a factor before anyone has said who they are. -/
@@ -179,46 +253,87 @@ structure Attempt where
   /-- The stamp of the client key's entry the provisional failure left. -/
   clientStamp : Nat := 0
 
-/-- Ask to make an attempt.  If any key of the request must still wait, the
-longest wait in seconds, and nothing is recorded.  Otherwise a failure is
-recorded against every key — in the same atomic step as the check — and the
+/-- Ask to make an attempt, counted against `account` (any key; its delay
+capped at `accountCap`) and the client address.  If either must still wait,
+the longer wait in seconds, and nothing is recorded.  Otherwise a failure is
+recorded against both — in the same atomic step as the check — and the
 attempt may go ahead. -/
-def RateLimiter.tryAcquire (rl : RateLimiter) (account : Option String) (client : String)
-    (now : Nat) : IO (Except Nat Attempt) :=
+def RateLimiter.tryAcquireKey (rl : RateLimiter) (account : Option Key) (client : String)
+    (now accountCap : Nat) : IO (Except Nat Attempt) :=
   rl.state.modifyGet fun st =>
     let p := rl.policy
     let st := st.prune p now
-    let keys := keysFor account client
-    let wait := keys.foldl (init := 0) fun w k =>
-      max w ((st.entries.get? k).elim 0 (p.wait · now))
+    let ck := Key.client client
+    let waitOf (k : Key) (cap : Nat) := (st.entries.get? k).elim 0 (p.waitCapped · now cap)
+    let wait := max (waitOf ck p.maxDelay) ((account.map (waitOf · accountCap)).getD 0)
     if wait > 0 then (.error wait, st)
     else
-      let ck := Key.client client
       let before := st.entries.get? ck
-      let st := keys.foldl (init := st) fun st k => st.fail p k now
-      (.ok { account := account.map Key.account, client := ck, clientBefore := before,
+      let st := (account.toList ++ [ck]).foldl (init := st) fun st k => st.fail p k now
+      (.ok { account, client := ck, clientBefore := before,
              clientStamp := (st.entries.get? ck).elim 0 (·.stamp) }, st)
 
+/-- Ask to make an attempt, counted against the account name, if the attempt
+names one (`Key.account`, its delay capped at `accountMaxDelay`), and the
+client address (`tryAcquireKey`). -/
+def RateLimiter.tryAcquire (rl : RateLimiter) (account : Option String) (client : String)
+    (now : Nat) : IO (Except Nat Attempt) :=
+  rl.tryAcquireKey (account.map Key.account) client now rl.policy.accountMaxDelay
+
+/-- Take back a provisional failure against `k`, which left the entry with
+`stamp` and found `before` there.  If the entry is still the one it left — the
+same stamp, not merely the same count and time — it goes back to what it was
+before, time included; if another failure has been counted since, only the
+count is taken back. -/
+def State.takeBack (st : State) (k : Key) (before : Option Entry) (stamp : Nat) : State :=
+  let entries := match st.entries.get? k with
+    | some e =>
+      if e.stamp == stamp then
+        match before with
+        | some b => st.entries.insert k b
+        | none => st.entries.erase k
+      else if e.failures ≤ 1 then st.entries.erase k
+      else st.entries.insert k { e with failures := e.failures - 1 }
+    | none => st.entries
+  { st with entries }
+
 /-- An attempt succeeded: clear the account's count, and take back the
-provisional failure from the address, leaving its earlier ones.  If the
-address's entry is still the one the attempt left — the same stamp, not merely
-the same count and time — it goes back to what it was before, time included;
-if another attempt has been counted since, only the count is taken back. -/
+provisional failure from the address, leaving its earlier ones
+(`State.takeBack`). -/
 def RateLimiter.succeed (rl : RateLimiter) (a : Attempt) : IO Unit :=
   rl.state.modify fun st =>
-    let entries := match a.account with
-      | some k => st.entries.erase k
-      | none => st.entries
-    let entries := match entries.get? a.client with
-      | some e =>
-        if e.stamp == a.clientStamp then
-          match a.clientBefore with
-          | some b => entries.insert a.client b
-          | none => entries.erase a.client
-        else if e.failures ≤ 1 then entries.erase a.client
-        else entries.insert a.client { e with failures := e.failures - 1 }
-      | none => entries
-    { st with entries }
+    let st := match a.account with
+      | some k => { st with entries := st.entries.erase k }
+      | none => st
+    st.takeBack a.client a.clientBefore a.clientStamp
+
+/-- A provisional failure recorded against one key (`RateLimiter.tryMark`). -/
+structure Mark where
+  /-- The key. -/
+  key : Key
+  /-- Its entry before the failure, if it had one. -/
+  before : Option Entry
+  /-- The stamp of the entry the failure left. -/
+  stamp : Nat
+
+/-- If `k` need not wait (its delay capped at `cap`), record a provisional
+failure against it, in the same atomic step as the check, and return it;
+otherwise record nothing.  Hand the mark to `RateLimiter.unmark` if the
+attempt succeeds. -/
+def RateLimiter.tryMark (rl : RateLimiter) (k : Key) (now cap : Nat) : IO (Option Mark) :=
+  rl.state.modifyGet fun st =>
+    let p := rl.policy
+    let st := st.prune p now
+    let before := st.entries.get? k
+    if before.elim 0 (p.waitCapped · now cap) > 0 then (none, st)
+    else
+      let st := st.fail p k now
+      (some { key := k, before, stamp := (st.entries.get? k).elim 0 (·.stamp) }, st)
+
+/-- The attempt a mark was for succeeded: take its failure back
+(`State.takeBack`). -/
+def RateLimiter.unmark (rl : RateLimiter) (m : Mark) : IO Unit :=
+  rl.state.modify (·.takeBack m.key m.before m.stamp)
 
 /-- How many keys the limiter remembers, for tests and monitoring. -/
 def RateLimiter.size (rl : RateLimiter) : IO Nat :=

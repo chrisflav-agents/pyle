@@ -76,6 +76,19 @@ def declaredParseTests : IO Unit := do
   check "a client id is checked" (refusedWith ("{\"a b\": {" ++ ok ++ "}}") "is not a client id")
   check "an unknown key is refused"
     (refusedWith ("{\"a\": {" ++ ok ++ ", \"redirectUri\": []}}") "'redirectUri' is not a key")
+  let longName := String.ofList (List.replicate (Oidc.maxClientNameLength + 1) 'n')
+  check "an over-long name is refused, naming the client and the limit"
+    (refusedWith ("{\"wiki\": {\"name\": \"" ++ longName ++ "\", \
+        \"redirectUris\": [\"https://a.example/cb\"], \"public\": true}}")
+      s!"the client 'wiki': a client's name has at most {Oidc.maxClientNameLength} characters \
+        (this one has {Oidc.maxClientNameLength + 1})")
+  let uris := ", ".intercalate ((List.range (Oidc.maxRedirectUris + 1)).map
+    (s!"\"https://a.example/cb{·}\""))
+  check "and so are too many redirect URIs"
+    (refusedWith ("{\"wiki\": {\"name\": \"Wiki\", \"redirectUris\": [" ++ uris ++ "], \
+        \"public\": true}}")
+      s!"the client 'wiki': a client has at most {Oidc.maxRedirectUris} redirect URIs and as \
+        many post-logout URIs (this one has {Oidc.maxRedirectUris + 1} and 0)")
   check "a name is required"
     (refusedWith "{\"a\": {\"redirectUris\": [\"https://a.example/cb\"], \"public\": true}}"
       "needs a 'name'")
