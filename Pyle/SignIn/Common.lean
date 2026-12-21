@@ -135,26 +135,36 @@ pending: each lives `challengeSeconds`, so this bounds how fast one address
 can begin ceremonies it does not finish. -/
 def maxPendingPerClient : Nat := 20
 
+/-- How many challenges one network (`networkPrefix`: an IPv6 /48, an IPv4
+/24) may have pending, so that a site with many /64s, or many addresses,
+cannot take the whole table. -/
+def maxPendingPerNetwork : Nat := 200
+
 /-- How many challenges may be pending overall. -/
 def maxPendingChallenges : Nat := 10000
 
+/-- The caps on pending challenges. -/
+def challengeCaps : Store.PendingCaps :=
+  { perClient := maxPendingPerClient, perNetwork := maxPendingPerNetwork,
+    total := maxPendingChallenges }
+
 /-- Issue a challenge for a ceremony asked for by the request `r`, or the
-reply refusing it: `429` when the client has `maxPendingPerClient` pending,
-`503` when the table is at `maxPendingChallenges`.  `kind` is recorded with
-it, for a registration (`Challenge.kind`), and so is `userHandle`, for an
-invitation's (`Challenge.userHandle`).  A challenge that is finished is
-deleted, so only begins without finishes count. -/
+reply refusing it: `429` when the client has `caps.perClient` pending or its
+network `caps.perNetwork`, `503` when the table is at `caps.total`.  `kind`
+is recorded with it, for a registration (`Challenge.kind`), and so is
+`userHandle`, for an invitation's (`Challenge.userHandle`).  A challenge that
+is finished is deleted, so only begins without finishes count. -/
 def newChallenge (ctx : Ctx) (r : Req) (purpose : ChallengePurpose) (user : Option UserId)
-    (perClient : Nat := maxPendingPerClient) (total : Nat := maxPendingChallenges)
+    (caps : Store.PendingCaps := challengeCaps)
     (kind : String := "") (userHandle : Option ByteArray := none) :
     IO (Except Reply ByteArray) := do
   let value ← Crypto.randomBytes 32
   let now ← ctx.clock
   match ← ctx.store.addChallengeCapped
       { value, purpose, user, expires := now + challengeSeconds, kind, userHandle }
-      (addressPrefix r.clientAddress) perClient total now with
+      (addressPrefix r.clientAddress) (networkPrefix r.clientAddress) caps now with
   | .added => return .ok value
-  | .clientFull => return .error (rateLimited challengeSeconds)
+  | .clientFull | .networkFull => return .error (rateLimited challengeSeconds)
   | .full =>
     return .error (Reply.error .serviceUnavailable "unavailable" "too many sign-ins are pending")
 

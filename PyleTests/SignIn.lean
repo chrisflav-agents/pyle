@@ -759,35 +759,93 @@ def concludeTests : IO Unit := withCtx fun ctx _ => do
 /-- Begin endpoints are limited by pending challenges. -/
 def beginLimitTests : IO Unit := withCtx fun ctx _ => do
   group "signin: pending challenges are capped"
+  let named := Json.mkObj [("name", "x")]
   let mut codes := #[]
   for _ in [0:SignIn.maxPendingPerClient + 1] do
-    codes := codes.push (← postJson ctx "/signin/webauthn/begin" emptyObj
+    codes := codes.push (← postJson ctx "/signin/webauthn/begin" named
       (client := "192.0.2.77")).status.toCode
   checkEq "an address may have twenty challenges pending"
     (codes.toList.take SignIn.maxPendingPerClient |>.all (· == 200), codes.back?)
     (true, some 429)
-  let named ← postJson ctx "/signin/webauthn/begin" (Json.mkObj [("name", "x")])
-    (client := "192.0.2.77")
-  checkEq "named begins count too" named.status.toCode 429
   let url ← SignIn.createInvitation ctx.store ctx.config.issuer "quinn" [] 3600 (← ctx.clock)
   let inv ← postJson ctx ((url.drop ctx.config.issuer.length).toString ++ "/begin") emptyObj
     (client := "192.0.2.77")
-  checkEq "and invitation begins" inv.status.toCode 429
+  checkEq "invitation begins count too" inv.status.toCode 429
+  let pending ← ctx.store.run fun c => Store.queryOne c "SELECT COUNT(*) FROM challenges" #[]
+    (Store.colNat · 0)
+  let anon ← postJson ctx "/signin/webauthn/begin" emptyObj (client := "192.0.2.77")
+  checkEq "a passkey begin is not refused" anon.status.toCode 200
+  checkEq "since it stores nothing"
+    (← ctx.store.run fun c => Store.queryOne c "SELECT COUNT(*) FROM challenges" #[] (Store.colNat · 0))
+    pending
   let v6a ← (List.range SignIn.maxPendingPerClient).mapM fun i =>
-    postJson ctx "/signin/webauthn/begin" emptyObj (client := s!"2001:db8::{i + 1}")
+    postJson ctx "/signin/webauthn/begin" named (client := s!"2001:db8::{i + 1}")
   check "an IPv6 /64 counts as one address" (v6a.all (·.status.toCode == 200))
   checkEq "so another host in it is refused"
-    (← postJson ctx "/signin/webauthn/begin" emptyObj (client := "2001:db8::ffff")).status.toCode
+    (← postJson ctx "/signin/webauthn/begin" named (client := "2001:db8::ffff")).status.toCode
     429
-  let other ← postJson ctx "/signin/webauthn/begin" emptyObj (client := "192.0.2.78")
+  checkEq "an IPv4 address written as IPv4-mapped counts as itself"
+    (← postJson ctx "/signin/webauthn/begin" named (client := "::ffff:192.0.2.77")).status.toCode
+    429
+  let other ← postJson ctx "/signin/webauthn/begin" named (client := "192.0.2.78")
   checkEq "another address is not affected" other.status.toCode 200
+  -- A network's /64s, or a /24's addresses, share a cap.
+  let caps : Store.PendingCaps := { perClient := 2, perNetwork := 3, total := 1000 }
+  let begin (addr : String) : IO UInt16 := do
+    match ← SignIn.newChallenge ctx (Req.mk' .post "/" (clientAddress := addr)) .authenticate
+        none (caps := caps) with
+    | .ok _ => return 200
+    | .error rep => return rep.status.toCode
+  let inNet ← ["2001:db8:5:1::1", "2001:db8:5:2::1", "2001:db8:5:3::1", "2001:db8:5:4::1"].mapM
+    begin
+  checkEq "a /48 may have only so many pending across its /64s" inNet [200, 200, 200, 429]
+  checkEq "another /48 is not affected" (← begin "2001:db8:6:1::1") 200
+  let inV4 ← ["198.51.100.1", "198.51.100.2", "198.51.100.3", "198.51.100.4"].mapM begin
+  checkEq "nor may an IPv4 /24 across its addresses" inV4 [200, 200, 200, 429]
   match ← SignIn.newChallenge ctx (Req.mk' .post "/" (clientAddress := "192.0.2.79"))
-      .authenticate none (total := 10) with
+      .authenticate none (caps := { SignIn.challengeCaps with total := 10 }) with
   | .error rep => checkEq "a full table answers 503" rep.status.toCode 503
   | .ok _ => check "a full table answers 503" false
 
+/-- The discoverable sign-in's challenge is not stored, and is answered at
+most once. -/
+def selfContainedTests : IO Unit := withCtx fun ctx clock => do
+  group "signin: self-contained challenges"
+  let u ← ctx.store.addUser "sol" [] 1
+  let k ← SoftKey.new
+  enrol ctx u k
+  let b ← postJson ctx "/signin/webauthn/begin" emptyObj
+  let opts := replyJson b
+  let first ← k.assert opts
+  let again ← k.assert opts
+  let finish (cred : Json) : IO UInt16 := do
+    return (← postJson ctx "/signin/webauthn/finish" (Json.mkObj [("credential", cred)])).status.toCode
+  checkEq "a challenge is answered once" (← finish first) 200
+  checkEq "and not a second time, even by a fresh assertion" (← finish again) 401
+  let some ch := (opts.getObjValAs? String "challenge").toOption.bind Base64Url.decode
+    | check "a challenge" false
+  let forged := ch.set! 30 (ch.get! 30 ^^^ 1)
+  check "a challenge pyle did not issue is not accepted"
+    (SignIn.Secrets.openSelfContained ctx.rootKey forged).isNone
+  check "one it did is" ((SignIn.Secrets.openSelfContained ctx.rootKey ch).isSome)
+  let late ← k.assert (replyJson (← postJson ctx "/signin/webauthn/begin" emptyObj))
+  clock.modify (· + SignIn.challengeSeconds + 1)
+  checkEq "an expired one is refused" (← finish late) 401
+
+/-- Addresses as limits see them. -/
+def addressTests : IO Unit := do
+  group "signin: client addresses"
+  checkEq "an IPv4-mapped address is the IPv4 address" (normaliseAddress "::ffff:192.0.2.1")
+    "192.0.2.1"
+  checkEq "in either spelling" (addressPrefix "::ffff:c000:0201") "192.0.2.1"
+  checkEq "other IPv6 addresses stay" (normaliseAddress "2001:db8::1") "2001:db8::1"
+  checkEq "an IPv6 network is its /48" (networkPrefix "2001:db8:1:2::3") "8193:3512:1::/48"
+  checkEq "an IPv4 network is its /24" (networkPrefix "::ffff:192.0.2.9") "192.0.2.0/24"
+
 /-- The sign-in tests. -/
 def signInTests : IO Unit := do
+  addressTests
+  selfContainedTests
   returnTests
   passkeyTests
   syncedTests

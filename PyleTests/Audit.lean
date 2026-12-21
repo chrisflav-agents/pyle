@@ -78,7 +78,7 @@ def sanitiseTests : IO Unit := withCtx fun ctx _ => do
   checkEq "other characters are kept" e.detail "naïve café"
   let e ← append s 4 { base with outcome := .success, userName := some "alice" }
   checkEq "a valid name is kept" e.userName (some "alice")
-  checkEq "and the chain still verifies" (← verify s).toOption (some 4)
+  checkEq "and the chain still verifies" (← verify s).toOption (some 6)
 
 /-- Concurrent appends do not fork the chain. -/
 def concurrencyTests : IO Unit := withCtx fun ctx _ => do

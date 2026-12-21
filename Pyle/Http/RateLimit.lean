@@ -37,7 +37,8 @@ forgets failures, so under a flood the limiter becomes more lenient, never
 stuck.
 
 **Addresses.**  An IPv6 client is keyed by its /64, since one host is usually
-given a whole /64 and could otherwise rotate through it.
+given a whole /64 and could otherwise rotate through it; an IPv4 address
+written as an IPv4-mapped IPv6 one is keyed as the IPv4 address.
 
 The state is in memory.  A restart forgets it, which costs an attacker a
 restart they cannot cause; and a factor that can be guessed (TOTP) also has a
@@ -102,14 +103,46 @@ def Key.ofName (tag name : String) : Key :=
     (List.range 8).foldl (fun acc i => (acc <<< 8) ||| (d.get! (off + i)).toUInt64) 0
   { hi := word 0, lo := word 8 }
 
+/-- A client address as limits see it: an IPv4 address written as an
+IPv4-mapped IPv6 one (`::ffff:192.0.2.1`, as a proxy listening on IPv6 may
+write it) is the IPv4 address it maps, so that one client is counted under
+one key however it is written. -/
+def normaliseAddress (address : String) : String :=
+  match Std.Net.IPv6Addr.ofString address with
+  | some a =>
+    let s := a.segments
+    if (List.range 5).all (s[·]!.toNat == 0) && s[5].toNat == 0xffff then
+      let hi := s[6].toNat
+      let lo := s[7].toNat
+      s!"{hi / 256}.{hi % 256}.{lo / 256}.{lo % 256}"
+    else address
+  | none => address
+
 /-- The part of a client address a limit applies to: an IPv6 address's /64,
-anything else as it is. -/
+anything else as it is (`normaliseAddress` first). -/
 def addressPrefix (address : String) : String :=
+  let address := normaliseAddress address
   match Std.Net.IPv6Addr.ofString address with
   | some a =>
     let s := a.segments
     s!"{s[0].toNat}:{s[1].toNat}:{s[2].toNat}:{s[3].toNat}::/64"
   | none => address
+
+/-- The network a client address is in, for limits wider than one client's:
+an IPv6 address's /48 — a site is commonly given one, and with it many /64s —
+and an IPv4 address's /24; anything else as it is (`normaliseAddress`
+first). -/
+def networkPrefix (address : String) : String :=
+  let address := normaliseAddress address
+  match Std.Net.IPv6Addr.ofString address with
+  | some a =>
+    let s := a.segments
+    s!"{s[0].toNat}:{s[1].toNat}:{s[2].toNat}::/48"
+  | none => match Std.Net.IPv4Addr.ofString address with
+    | some a =>
+      let o := a.octets
+      s!"{o[0].toNat}.{o[1].toNat}.{o[2].toNat}.0/24"
+    | none => address
 
 /-- The key for an account name, normalised: trimmed and lower-cased, so that
 `Alice ` and `alice` share a count.  The count exists whether or not the

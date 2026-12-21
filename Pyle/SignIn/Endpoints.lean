@@ -292,17 +292,18 @@ def namedAllowList (rootKey : ByteArray) (name : String) (ids : List ByteArray) 
     Secrets.paddingCredentialId rootKey name i
   (ids ++ padding).map (descriptor · [])
 
-/-- `POST /signin/webauthn/begin`: options for a passkey (`{}`) or for a named
-account's security keys (`{"name"}`). -/
+/-- `POST /signin/webauthn/begin`: options for a passkey (`{}`), with a
+self-contained challenge that is not stored, or for a named account's
+security keys (`{"name"}`), with a stored one. -/
 def beginSignIn : Handler := fun ctx r => do
   let j ← match jsonBody r with
     | .ok j => pure j
     | .error rep => return rep
   match (strField j "name").map normaliseName |>.filter (!·.isEmpty) with
   | none =>
-    let ch ← match ← newChallenge ctx r .authenticate none with
-      | .ok ch => pure ch
-      | .error rep => return rep
+    -- The discoverable flow stores nothing until it is answered.
+    let ch := Secrets.selfContainedChallenge ctx.rootKey ((← ctx.clock) + challengeSeconds)
+      (← Crypto.randomBytes 16)
     return .json (requestOptions ctx ch [] "required")
   | some name =>
     let user ← ctx.store.findUserByName name

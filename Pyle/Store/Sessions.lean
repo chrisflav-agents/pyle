@@ -211,6 +211,11 @@ def Store.consumeChallenge (s : Store) (value : ByteArray) (purpose : ChallengeP
                userHandle := ← colOpt colBlob st 4 : ChallengeRow }
   return challengeDecision value purpose now row
 
+/-- The `purpose` of a row that records a self-contained challenge as
+spent (`Store.spendChallenge`); no challenge is issued for it, so
+`consumeChallenge` never accepts such a row. -/
+def spentPurpose : String := "spent"
+
 /-- Remove every expired challenge; how many. -/
 def Store.purgeChallenges (s : Store) (now : Nat) : IO Nat := s.run fun c =>
   exec c "DELETE FROM challenges WHERE expires <= ?" #[now]

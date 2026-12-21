@@ -76,9 +76,28 @@ def normalise (typed : String) : Option String :=
   let cs := typed.toUpper.toList.filter alphabet.contains
   if cs.length == userCodeLength && typed.length ≤ 32 then some (String.ofList cs) else none
 
+/-- How many device authorizations one client address (an IPv6 client's
+/64) may have pending. -/
+def maxPendingPerClient : Nat := 10
+
+/-- How many one network (`networkPrefix`: an IPv6 /48, an IPv4 /24) may have
+pending. -/
+def maxPendingPerNetwork : Nat := 100
+
+/-- How many may be pending overall: each holds a user code, and the user
+codes must stay hard to guess. -/
+def maxPendingDeviceCodes : Nat := 5000
+
+/-- The caps on pending device authorizations. -/
+def deviceCaps : Store.PendingCaps :=
+  { perClient := maxPendingPerClient, perNetwork := maxPendingPerNetwork,
+    total := maxPendingDeviceCodes }
+
 /-- `POST /device_authorization` (RFC 8628 §3.1): authenticate the client as
 the token endpoint does, record a device code and a user code, and answer
-with both and where to go. -/
+with both and where to go.  Pending authorizations are capped per client
+address, per network and overall (`deviceCaps`): past a cap the request is
+refused with `429` or `503`, and nothing is recorded. -/
 def authorization : Handler := fun ctx r => do
   let .ok form := r.form | return oauthError "invalid_request" "the body must be a form"
   let client ← match ← authenticateClient ctx.store r form with
@@ -96,10 +115,17 @@ def authorization : Handler := fun ctx r => do
     if userCode.isEmpty then
       let candidate ← newUserCode
       try
-        ctx.store.addDeviceCode (tokenHash deviceCode)
-          { userCode := candidate, clientId := client.id, scope := " ".intercalate scopes,
-            interval := ctx.config.devicePollSeconds, expires }
-        userCode := candidate
+        match ← ctx.store.addDeviceCodeCapped (tokenHash deviceCode)
+            { userCode := candidate, clientId := client.id, scope := " ".intercalate scopes,
+              interval := ctx.config.devicePollSeconds, expires }
+            (addressPrefix r.clientAddress) (networkPrefix r.clientAddress) deviceCaps now with
+        | .added => userCode := candidate
+        | .clientFull | .networkFull =>
+          return (oauthError "slow_down" "too many device authorizations are pending"
+            .tooManyRequests).withHeader "Retry-After" (toString ctx.config.deviceCodeSeconds)
+        | .full =>
+          return oauthError "temporarily_unavailable"
+            "too many device authorizations are pending" .serviceUnavailable
       catch _ => pure ()
   if userCode.isEmpty then return oauthError "server_error" "" .internalServerError
   let uri := issuerUrl ctx "/device"

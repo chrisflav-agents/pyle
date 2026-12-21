@@ -138,6 +138,46 @@ the challenge means nothing has to be remembered between the two requests. -/
 def invitationHandle (rootKey challenge : ByteArray) : ByteArray :=
   LeanBiscuit.Hmac.sha256 (invitationHandleKey rootKey) challenge
 
+/-- The key self-contained challenges are authenticated with. -/
+def challengeKey (rootKey : ByteArray) : ByteArray := derive rootKey "pyle passkey-challenge v1"
+
+/-- The first byte of a self-contained challenge.  A stored challenge is 32
+random bytes and a self-contained one 41, so the two are told apart by their
+length; the byte leaves room for a later format. -/
+def selfContainedTag : UInt8 := 1
+
+/-- The length of a self-contained challenge: the tag, the expiry, 16 random
+bytes and a 16-byte tag. -/
+def selfContainedLength : Nat := 41
+
+/-- The authentication tag of a self-contained challenge's first 25 bytes. -/
+def challengeMac (rootKey body : ByteArray) : ByteArray :=
+  (LeanBiscuit.Hmac.sha256 (challengeKey rootKey) body).extract 0 16
+
+/-- Whether two byte strings are equal, looking at every byte whatever the
+first difference. -/
+def sameBytes (a b : ByteArray) : Bool :=
+  a.size == b.size &&
+    (List.range a.size).foldl (fun acc i => acc ||| (a.get! i ^^^ b.get! i)) 0 == 0
+
+/-- A challenge pyle can check without having stored it, for the
+discoverable sign-in (`POST /signin/webauthn/begin` with no name): the tag,
+when it expires, `nonce` (16 random bytes), and an HMAC of those under a key
+derived from the root key.  Nothing is stored when it is issued, so beginning
+ceremonies takes no room; it is made single-use when it is answered
+(`Store.spendChallenge`). -/
+def selfContainedChallenge (rootKey : ByteArray) (expires : Nat) (nonce : ByteArray) :
+    ByteArray :=
+  let body := ByteArray.mk #[selfContainedTag] ++ be64 expires ++ nonce
+  body ++ challengeMac rootKey body
+
+/-- When a self-contained challenge expires, if it is one pyle issued. -/
+def openSelfContained (rootKey challenge : ByteArray) : Option Nat :=
+  if challenge.size == selfContainedLength && challenge.get! 0 == selfContainedTag &&
+      sameBytes (challengeMac rootKey (challenge.extract 0 25)) (challenge.extract 25 41) then
+    some (ofBe64 (challenge.extract 1 9))
+  else none
+
 /-- The lengths a padding credential id may have.  Authenticators choose
 their own ids, and these are the lengths common ones use (16 bytes for many
 security keys, 32 and 64 for platform passkeys), so a padding id does not

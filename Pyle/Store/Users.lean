@@ -200,22 +200,35 @@ def Store.addUser (s : Store) (name : String) (groups : List String) (now : Nat)
       | throw (.userError "store: the new user was not returned")
     return u
 
+/-- What changing an account's contact details came to. -/
+inductive ContactChange where
+  /-- They were changed: the account before and after. -/
+  | changed (before after : User)
+  /-- There is no such account. -/
+  | missing
+  /-- The email address is another account's; why, to show. -/
+  | taken (why : String)
+
 /-- Change an account's email address and display name together: for each,
 `none` leaves it, `some none` clears it and `some (some v)` sets it.  Both new
 values are checked (`normalizeEmail`, `normalizeDisplayName`, the address not
 another account's) before either is written, and both are written in one
-transaction, so a bad one changes nothing.  The account before and after, or
-`none` if there is no such account. -/
-def Store.setUserContact (s : Store) (id : UserId)
-    (email displayName : Option (Option String) := none) : IO (Option (User × User)) := do
+transaction, so a bad one changes nothing.  With `handle`, the account must
+still be the one with that WebAuthn user handle — the one that was looked up —
+and is `missing` otherwise.  Throws if a value is invalid. -/
+def Store.changeUserContact (s : Store) (id : UserId) (handle : Option ByteArray := none)
+    (email displayName : Option (Option String) := none) : IO ContactChange := do
   let (newEmail, newName) ← normalizeContact (email.getD none) (displayName.getD none)
   s.atomically fun c => do
     let some before ← queryOne c s!"SELECT {userColumns} FROM users WHERE id = ?" #[id]
         readUser
-      | return none
+      | return .missing
+    if let some h := handle then
+      if before.handle != h then return .missing
     if email.isSome then
       if let some e := newEmail then
-        if let some owner ← emailOwner c e (some id) then throw (emailTaken e owner)
+        if let some owner ← emailOwner c e (some id) then
+          return .taken (toString (emailTaken e owner))
       discard <| exec c "UPDATE users SET email = ? WHERE id = ?" #[Value.opt newEmail, id]
     if displayName.isSome then
       discard <| exec c "UPDATE users SET display_name = ? WHERE id = ?"
@@ -223,7 +236,16 @@ def Store.setUserContact (s : Store) (id : UserId)
     let some after ← queryOne c s!"SELECT {userColumns} FROM users WHERE id = ?" #[id]
         readUser
       | throw (.userError "store: the account was not read back")
-    return some (before, after)
+    return .changed before after
+
+/-- As `changeUserContact`, throwing if the address is another account's.
+The account before and after, or `none` if there is no such account. -/
+def Store.setUserContact (s : Store) (id : UserId)
+    (email displayName : Option (Option String) := none) : IO (Option (User × User)) := do
+  match ← s.changeUserContact id none email displayName with
+  | .changed before after => return some (before, after)
+  | .missing => return none
+  | .taken why => throw (.userError why)
 
 /-- Set or clear an account's email address (`setUserContact`).  Fails if the
 address is invalid or another account's.  Whether the account existed. -/

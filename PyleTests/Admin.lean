@@ -801,9 +801,28 @@ def adminConfigTests : IO Unit := do
   check "lets it read" (Admin.rule true .phr false false == .allow)
   check "and lets a fresh phrh session change things" (Admin.rule true .phrh true true == .allow)
 
+/-- An account looked up before a transaction is checked again inside it:
+an id given to another account since is not the account looked up. -/
+def adminStaleTargetTests : IO Unit := withCtx fun ctx _ => do
+  group "admin: a stale account"
+  let dan ← ctx.store.addUser "dan" [] 1
+  discard <| ctx.store.removeUser dan.id 2
+  let eve ← ctx.store.addUser "eve" [] 3
+  checkEq "the id is given out again" eve.id dan.id
+  checkEq "but the old account is not found under it"
+    ((← ctx.store.atomically fun c => Admin.accountIn c dan).map (·.name)) none
+  checkEq "the new one is" ((← ctx.store.atomically fun c => Admin.accountIn c eve).map (·.name))
+    (some "eve")
+  match ← ctx.store.changeUserContact dan.id (some dan.handle) (displayName := some (some "D")) with
+  | .missing => check "a contact change for the old account changes nothing" true
+  | _ => check "a contact change for the old account changes nothing" false
+  checkEq "and the new account keeps its details"
+    ((← ctx.store.findUserByName "eve").bind (·.displayName)) none
+
 /-- The administration tests. -/
 def adminTests : IO Unit := do
   adminConfigTests
+  adminStaleTargetTests
   adminAccessTests
   adminOriginTests
   lastAdminTests

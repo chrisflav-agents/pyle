@@ -51,33 +51,84 @@ def Store.removePassword (s : Store) (user : UserId) (passwords : Bool := true) 
 
 /-! ## Capped challenges -/
 
-/-- Whether a challenge was recorded. -/
+/-- Whether a challenge, or a device authorization, was recorded. -/
 inductive ChallengeAdmission where
   /-- It was. -/
   | added
-  /-- The client already has as many challenges pending as it may. -/
+  /-- The client already has as many pending as it may. -/
   | clientFull
-  /-- The table already has as many challenges pending as it may. -/
+  /-- The client's network already has as many pending as it may. -/
+  | networkFull
+  /-- The table already has as many pending as it may. -/
   | full
   deriving BEq, Repr
 
-/-- Record a challenge asked for by `client` (an address, or its /64), unless
-that client already has `perClient` challenges pending at `now`, or there are
-`total` pending overall.  The counts and the insert are one transaction. -/
-def Store.addChallengeCapped (s : Store) (ch : Challenge) (client : String)
-    (perClient total now : Nat) : IO ChallengeAdmission := s.atomically fun c => do
-  let all ← queryOne c "SELECT COUNT(*) FROM challenges WHERE expires > ?" #[now] (colNat · 0)
-  if all.getD 0 ≥ total then return .full
-  let mine ← queryOne c
-    "SELECT COUNT(*) FROM challenges WHERE client_address = ? AND expires > ?" #[client, now]
-    (colNat · 0)
-  if mine.getD 0 ≥ perClient then return .clientFull
+/-- The caps on what clients may leave pending. -/
+structure PendingCaps where
+  /-- Per client (an address, or its /64). -/
+  perClient : Nat
+  /-- Per network (`Http.networkPrefix`). -/
+  perNetwork : Nat
+  /-- Overall. -/
+  total : Nat
+
+/-- Which cap, if any, a table's pending rows have reached, counted by
+`pendingWhere` (a `WHERE` clause with one parameter, `now`). -/
+def admissionIn (c : SQLite) (table pendingWhere : String) (client network : String)
+    (caps : PendingCaps) (now : Nat) : IO ChallengeAdmission := do
+  let count (cond : String) (ps : Array Value) : IO Nat := do
+    return (← queryOne c s!"SELECT COUNT(*) FROM {table} WHERE {pendingWhere}{cond}"
+      (#[Value.int now] ++ ps) (colNat · 0)).getD 0
+  if (← count "" #[]) ≥ caps.total then return .full
+  if (← count " AND client_network = ?" #[network]) ≥ caps.perNetwork then
+    return .networkFull
+  if (← count " AND client_address = ?" #[client]) ≥ caps.perClient then return .clientFull
+  return .added
+
+/-- Record a challenge asked for by `client` (an address, or its /64) in
+`network` (its /48 or /24), unless that client already has
+`caps.perClient` challenges pending at `now`, its network
+`caps.perNetwork`, or there are `caps.total` pending overall.  The counts
+and the insert are one transaction.  Rows that mark a self-contained
+challenge as spent (`spentPurpose`) are not pending, and are not counted. -/
+def Store.addChallengeCapped (s : Store) (ch : Challenge) (client network : String)
+    (caps : PendingCaps) (now : Nat) : IO ChallengeAdmission := s.atomically fun c => do
+  let admission ← admissionIn c "challenges" s!"expires > ? AND purpose != '{spentPurpose}'"
+    client network caps now
+  unless admission == .added do return admission
   discard <| exec c
     "INSERT INTO challenges (challenge, purpose, user_id, expires, client_address, kind, \
-      user_handle) VALUES (?, ?, ?, ?, ?, ?, ?)"
+      user_handle, client_network) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
     #[ch.value, ch.purpose.toString, Value.opt ch.user, ch.expires, client, ch.kind,
-      Value.opt ch.userHandle]
+      Value.opt ch.userHandle, network]
   return .added
+
+/-- Record a device authorization asked for by `client` in `network`, under
+the caps on pending ones, as `addChallengeCapped` does for challenges.  A
+user code that is taken throws, and nothing is recorded. -/
+def Store.addDeviceCodeCapped (s : Store) (deviceCodeHash : SecretHash) (d : DeviceCode)
+    (client network : String) (caps : PendingCaps) (now : Nat) : IO ChallengeAdmission :=
+    s.atomically fun c => do
+  let admission ← admissionIn c "device_codes" "status = 'pending' AND expires > ?"
+    client network caps now
+  unless admission == .added do return admission
+  discard <| exec c
+    "INSERT INTO device_codes (device_code_hash, user_code, client_id, scope, status, \
+      interval, expires, client_address, client_network) \
+      VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)"
+    #[deviceCodeHash, d.userCode, d.clientId, d.scope, d.interval, d.expires, client, network]
+  return .added
+
+/-- Mark a self-contained challenge (one pyle can check without having
+stored it) as spent until it expires: `true` if this was the first time, and
+`false` if it had been spent already.  A challenge whose row has outlived its
+expiry is purged with the others (`purgeChallenges`), by which time the
+challenge itself is refused as expired. -/
+def Store.spendChallenge (s : Store) (value : ByteArray) (expires : Nat) : IO Bool :=
+  s.run fun c => do
+    return (← exec c
+      s!"INSERT INTO challenges (challenge, purpose, expires) VALUES (?, '{spentPurpose}', ?) \
+        ON CONFLICT (challenge) DO NOTHING" #[value, expires]) > 0
 
 /-- Whether an unspent recovery code with this digest exists, without
 spending it. -/

@@ -132,9 +132,40 @@ def deviceFlowTests : IO Unit := withCtx fun ctx clock => do
   checkEq "an expired code: expired_token" (jsonStr (← pollDevice ctx dc) "error")
     (some "expired_token")
 
+/-- Pending device authorizations are capped per address and per network. -/
+def deviceCapTests : IO Unit := withCtx fun ctx _ => do
+  group "device: pending authorizations are capped"
+  discard <| addClients ctx
+  let ask (addr : String) : IO Reply :=
+    Server.route ctx (Req.mk' .post "/device_authorization"
+      [("Content-Type", "application/x-www-form-urlencoded")]
+      (queryString [("client_id", "cli"), ("scope", "openid")]).toUTF8 (clientAddress := addr))
+  let mut codes := #[]
+  for _ in [0:Device.maxPendingPerClient + 1] do
+    codes := codes.push (← ask "192.0.2.5").status.toCode
+  checkEq "an address may have only so many pending"
+    (codes.toList.take Device.maxPendingPerClient |>.all (· == 200), codes.back?)
+    (true, some 429)
+  let refused ← ask "192.0.2.5"
+  checkEq "and is told to slow down" (jsonStr refused "error") (some "slow_down")
+  checkEq "another address may still ask" (← ask "203.0.113.5").status.toCode 200
+  let mut net := #[]
+  for i in [0:Device.maxPendingPerNetwork / Device.maxPendingPerClient + 1] do
+    for j in [0:Device.maxPendingPerClient] do
+      net := net.push (← ask s!"2001:db8:7:{i}::{j + 1}").status.toCode
+  checkEq "and a /48 only so many across its /64s"
+    ((net.toList.take Device.maxPendingPerNetwork).all (· == 200),
+      (net.toList.drop Device.maxPendingPerNetwork).all (· == 429))
+    (true, true)
+  let pending ← ctx.store.run fun c =>
+    Store.queryOne c "SELECT COUNT(*) FROM device_codes" #[] (Store.colNat · 0)
+  checkEq "nothing refused is stored" pending
+    (some (Device.maxPendingPerClient + 1 + Device.maxPendingPerNetwork))
+
 /-- The device grant. -/
 def deviceGrantTests : IO Unit := do
   userCodeTests
   deviceFlowTests
+  deviceCapTests
 
 end PyleTests
