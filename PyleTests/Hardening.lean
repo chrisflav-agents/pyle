@@ -755,7 +755,8 @@ def reRegisterTests : IO Unit := withCtx fun ctx _ => do
   checkEq "the pending code is refused" (jsonStr r "error") (some "invalid_grant")
   -- A client stored before redirect URIs were checked as now is warned about at start.
   checkEq "no stored client to warn about" (← storedUriWarnings ctx.store) []
-  ctx.store.putClient { id := "old", name := "Old", secretHash := none,
+  ctx.store.putClient {
+    id := "old", name := "Old", secretHash := none,
     redirectUris := ["javascript:alert(1)", appRedirect], scopes := ["openid"], created := 1 }
   discard <| ctx.store.setClientSettings "old" { postLogoutRedirectUris := ["data:text/html,x"] }
   let ws ← storedUriWarnings ctx.store
