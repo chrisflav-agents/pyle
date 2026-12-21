@@ -576,17 +576,72 @@ def signInRateLimitTests : IO Unit := withCtx fun ctx _ => do
   checkEq "but cannot hold the account back from other addresses" many
     [401, 401, 401, 401, 401, 401]
   checkEq "nor can many addresses failing a first factor" (← guess "198.18.9.1") 401
-  -- Once a first factor checks out, failures count against the account itself.
+
+/-- The account's code key: every failed code sign-in counts, from every
+address, and while it waits an attempt fails as a wrong password does. -/
+def codesAccountLimitTests : IO Unit :=
+    withSignInCtx (fun c => { c with allowPasswords := true }) fun ctx clock => do
+  group "signin: code sign-ins per account"
+  let ivy ← ctx.store.addUser "ivy" [] 1
+  let secret ← giveTotp ctx ivy
+  ctx.store.setPassword ivy.id (← Factor.Password.hash "correct horse battery") 1
   let codes ← Factor.RecoveryCode.generate
-  ctx.store.setRecoveryCodes frank.id .empty
+  ctx.store.setRecoveryCodes ivy.id .empty
     (codes.map (Factor.RecoveryCode.digest (SignIn.Secrets.recoveryKey ctx.rootKey)))
-  let known ← (List.range 6).mapM fun i => guess s!"203.0.{i}.1" (codes.headD "")
-  checkEq "a known first factor with wrong second ones is limited across addresses" known
-    [401, 401, 401, 401, 429, 429]
-  for _ in [0:20] do ctx.limiter.failAccount "frank" (← ctx.clock)
-  let wait ← ctx.limiter.accountWait "frank" (← ctx.clock)
-  check "and the account's own delay is capped"
-    (0 < wait && wait ≤ ctx.limiter.policy.accountMaxDelay) s!"{wait}"
+  let fresh : IO Ctx := return { ctx with limiter := ← RateLimiter.new }
+  let codesIn (ctx : Ctx) (fields : List (String × Json)) (client : String) : IO Reply :=
+    postJson ctx "/signin/codes" (Json.mkObj ([("name", Json.str "ivy")] ++ fields))
+      (client := client)
+  let pw := Json.str "correct horse battery"
+  let shape (r : Reply) := (r.status.toCode, r.bodyText, r.contentType, r.headers)
+  let p := ctx.limiter.policy
+  -- A right password with a wrong recovery code, again and again.
+  let c1 ← fresh
+  let mut rightPw := #[]
+  for i in [0:p.freeFailures + 2] do
+    rightPw := rightPw.push (← codesIn c1 [("password", pw), ("recovery", "AAAAA-AAAAA")]
+      s!"203.0.113.{i}")
+  let next ← codesIn c1 [("password", pw), ("recovery", "AAAAA-AAAAA")] "203.0.113.200"
+  let c2 ← fresh
+  let mut wrongPw := #[]
+  for i in [0:p.freeFailures + 2] do
+    wrongPw := wrongPw.push (← codesIn c2 [("password", "incorrect horse"),
+      ("recovery", "AAAAA-AAAAA")] s!"203.0.113.{i}")
+  let nextWrong ← codesIn c2 [("password", "incorrect horse"), ("recovery", "AAAAA-AAAAA")]
+    "203.0.113.200"
+  checkEq "a right password with a wrong recovery code is answered as a wrong password"
+    (rightPw.map shape) (wrongPw.map shape)
+  checkEq "and so is the next attempt" (shape next) (shape nextWrong)
+  checkEq "which is a 401" next.status.toCode 401
+  check "without Retry-After" (next.header "Retry-After").isNone
+  -- Wrong passwords from many addresses reach the account's cap.
+  let c3 ← fresh
+  for i in [0:p.freeFailures + 8] do
+    let r ← codesIn c3 [("password", "incorrect horse"), ("totp", "000000")] s!"198.18.{i}.1"
+    checkEq s!"guess {i} is refused" r.status.toCode 401
+    clock.modify (· + p.codesMaxDelay - 1)
+  clock.modify (· + 1)
+  discard <| codesIn c3 [("password", "incorrect horse"), ("totp", "000000")] "198.18.100.1"
+  let t ← clock.get
+  clock.set (t + p.codesMaxDelay - 1)
+  let held ← codesIn c3 [("password", pw), ("totp", totpAt secret (← clock.get))] "2001:db8:1::1"
+  checkEq "then even the right factors from a new address fail" held.status.toCode 401
+  check "without Retry-After" (held.header "Retry-After").isNone
+  check "and nothing was used up" ((← lastSteps ctx ivy.id) == [none])
+  clock.set (t + p.codesMaxDelay)
+  let free ← codesIn c3 [("password", pw), ("totp", totpAt secret (← clock.get))] "2001:db8:1::1"
+  checkEq "until the account's capped delay has passed" free.status.toCode 200
+  -- One address alone cannot hold the account back beyond the cap.
+  let c4 ← fresh
+  let mut last := 0
+  for _ in [0:40] do
+    let r ← codesIn c4 [("password", "incorrect horse"), ("totp", "000000")] "192.0.2.66"
+    if r.status.toCode == 429 then
+      clock.modify (· + ((r.header "Retry-After").bind (·.toNat?)).getD 1)
+    else last ← clock.get
+  clock.set (last + p.codesMaxDelay)
+  let owner ← codesIn c4 [("password", pw), ("totp", totpAt secret (← clock.get))] "2001:db8:2::1"
+  checkEq "one address cannot keep the owner out past the cap" owner.status.toCode 200
 
 /-- Step-up, `max_age` and `acr=phr`. -/
 def stepUpTests : IO Unit := withCtx fun ctx clock => do
@@ -876,6 +931,7 @@ def signInTests : IO Unit := do
   codeTests
   passwordsOffTests
   signInRateLimitTests
+  codesAccountLimitTests
   stepUpTests
   redirectTests
   establishTests

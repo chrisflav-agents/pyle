@@ -350,10 +350,15 @@ code and a recovery code.  Fewer than two, or a body asking for more than
 `mfa`, is refused before anything is checked.
 
 Anyone may try any account here, so an attempt is counted against the
-account per client address (`Key.accountAt`) and against the address; the
-account's own count (`Key.account`, whose delay is capped) must not be
-waiting, and is added to only when a factor after the first fails — when
-whoever tries knows the first. -/
+account per client address (`Key.accountAt`) and against the address, which
+answer `429` when they must wait.  Every failed attempt, whichever factor
+failed, also counts against the account's code key (`Key.codes`), from every
+address; while that key must wait (at most `codesMaxDelay`), an attempt fails
+as a wrong password does — the password is still hashed, its result unused —
+so neither the status nor the body nor the headers tell which factor was
+wrong, or whether the password was right.  Such an attempt is not counted
+against the code key again, so the owner is held back for at most
+`codesMaxDelay` after the last attempt that was looked at. -/
 def signInWithCodes : Handler := fun ctx r => do
   let j ← match jsonBody r with
     | .ok j => pure j
@@ -371,24 +376,24 @@ def signInWithCodes : Handler := fun ctx r => do
     return Reply.error .badRequest "two_factors_required"
       "two of a password, a TOTP code and a recovery code are needed"
   unless Acr.mfa.satisfies want do return strongerRequired want
-  -- Counted per account and address; the account's own count is only
-  -- checked here, and only added to once a first factor has checked out.
-  let wait ← ctx.limiter.accountWait name (← ctx.clock)
-  if wait > 0 then
-    Audit.log ctx r .signIn .refused (userName := some name) (detail := "rate limited")
-    return rateLimited wait
-  let first := if extras.password.isSome then "password"
-    else if extras.recovery.isSome then "recovery" else "totp"
   limited ctx r .signIn (some name) (accountKey := some (Key.accountAt name r.clientAddress))
       (accountCap := ctx.limiter.policy.maxDelay) fun lim attempt => do
     let user ← ctx.store.findUserByName name
-    let some user := user.filter (!·.disabled)
+    let user := user.filter (!·.disabled)
+    let some mark ← lim.tryMark (Key.codes name) (← ctx.clock) lim.policy.codesMaxDelay
+      | -- Held back: the same work and answer as a wrong first factor.
+        if let some p := extras.password then discard <| checkPassword ctx (user.map (·.id)) p
+        else if let (some u, some code) := (user, extras.recovery) then
+          discard <| recoveryCodeValid ctx u.id code
+        Audit.log ctx r .signIn .failure (userName := some name)
+          (detail := "held back by earlier failures")
+        return authenticationFailed
+    let some user := user
       | if let some p := extras.password then discard <| checkPassword ctx none p
         Audit.log ctx r .signIn .failure (userName := some name) (detail := "unknown user")
         return authenticationFailed
     match ← checkExtras ctx r user extras with
     | .error (f, why) =>
-      if f != first then lim.failAccount name (← ctx.clock)
       Audit.log ctx r .signIn .failure (userName := some name) (factor := some f) (detail := why)
       return authenticationFailed
     | .ok factors =>
@@ -401,7 +406,7 @@ def signInWithCodes : Handler := fun ctx r => do
           (detail := s!"{want.identifier} asked for")
         return strongerRequired want
       let reply ← concludeAndRecord ctx r .signIn name sa ret false lim [attempt]
-      if reply.status.toCode < 300 then lim.clearAccount name
+      if reply.status.toCode < 300 then lim.unmark mark
       return reply
 
 end SignIn
