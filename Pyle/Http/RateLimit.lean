@@ -47,8 +47,9 @@ What filling the main table must not reset is an account's code key
 its password from everywhere.  Marks (`RateLimiter.tryMark`), which is how
 code keys are recorded, are kept in a table of their own (`State.marked`, at
 most `maxMarked`), which new client addresses and account names do not touch.
-When it is full it drops first the entries whose loss gives nothing back
-(`Policy.holds`: within the free failures, or forgotten), then those that
+When it is full it drops first the entries whose loss gives back at most the
+free failures already used (`Policy.holds`: within the free failures, or
+forgotten), then those that
 count, oldest first.  To push out a code key that counts, someone must first
 bring about three quarters of that table's worth of other code keys past their
 free failures, after its last failure — several evaluated attempts each,
@@ -281,23 +282,30 @@ def evict (m : Std.HashMap Key Entry) (keys : List Key) (cap : Nat)
 /-- The order the main table drops entries in: those not waiting first
 (`Policy.waiting`, against each key's own cap), oldest first, so forgotten ones
 before all; then the waiting ones, those with the fewest failures first, and
-of those the oldest. -/
+of those the oldest.  Ties go by `Entry.stamp`, which no two entries share, so
+the order is strict and total: `Array.qsort` is quadratic on a run of equal
+entries, and a flood records many keys within the same second. -/
 def Policy.dropsBefore (p : Policy) (now : Nat) (a b : Entry) : Bool :=
   match p.waiting a now, p.waiting b now with
   | false, true => true
   | true, false => false
-  | false, false => a.lastFailure < b.lastFailure
+  | false, false => a.lastFailure < b.lastFailure ||
+      (a.lastFailure == b.lastFailure && a.stamp < b.stamp)
   | true, true => a.failures < b.failures ||
-      (a.failures == b.failures && a.lastFailure < b.lastFailure)
+      (a.failures == b.failures && (a.lastFailure < b.lastFailure ||
+        (a.lastFailure == b.lastFailure && a.stamp < b.stamp)))
 
-/-- The order the table of marks drops entries in: those whose loss gives
-nothing back (`Policy.holds`: within the free failures, or forgotten) first,
-then the others; each oldest first. -/
+/-- The order the table of marks drops entries in: those whose loss gives back
+at most the free failures already used (`Policy.holds`: within the free
+failures, or forgotten) first,
+then the others; each oldest first, ties by `Entry.stamp` (as in
+`Policy.dropsBefore`). -/
 def Policy.dropsMarkBefore (p : Policy) (now : Nat) (a b : Entry) : Bool :=
   match p.holds a now, p.holds b now with
   | false, true => true
   | true, false => false
-  | _, _ => a.lastFailure < b.lastFailure
+  | _, _ => a.lastFailure < b.lastFailure ||
+      (a.lastFailure == b.lastFailure && a.stamp < b.stamp)
 
 /-- Drop forgotten entries, if a sweep is due; and make room for those of
 `keys` the main table and of `marks` the table of marks does not hold
@@ -421,7 +429,7 @@ structure Mark where
 failure against it, in the same atomic step as the check, and return it;
 otherwise record nothing.  Marks are kept in a table of their own
 (`State.marked`), which makes room by dropping first the entries whose loss
-gives nothing back (`Policy.holds`), so a full main table cannot push out a
+gives back at most the free failures already used (`Policy.holds`), so a full main table cannot push out a
 count past its free failures; a full table of marks never refuses a key
 either.  Hand the mark to `RateLimiter.unmark` if the attempt succeeds. -/
 def RateLimiter.tryMark (rl : RateLimiter) (k : Key) (now cap : Nat) : IO (Option Mark) :=

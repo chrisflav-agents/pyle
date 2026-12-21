@@ -709,8 +709,8 @@ family (`pyle sessions revoke --all`), and new authenticator apps.
   a new key when full: it drops a quarter of its entries, those not waiting
   (each against its own key's cap) first, then those waiting with the fewest
   failures.  Code counts are kept in a table of their own, which drops those
-  within their free failures first, so filling either table does not give an
-  account's password its free guesses back.
+  within their free failures first, so filling either table gives an account's
+  password back at most the free failures it had already used.
 - **CSRF.**  `SameSite=Lax`, plus an `Origin` check on every state-changing
   request; the WebAuthn challenge is itself a CSRF token for the ceremony.
 - **Clickjacking.**  `frame-ancestors 'none'`, and a strict CSP: the sign-in

@@ -238,6 +238,34 @@ def rateLimitTests : IO Unit := do
   check "which stays within its cap" ((← rl14.markedSize) ≤ 40) s!"{← rl14.markedSize}"
   check "and refuses no new mark for want of room"
     (← rl14.tryMark (Key.codes "new") (lastMark + 71) 60).isSome
+  -- A full table whose entries all failed in the same second, as a flood
+  -- leaves it: making room sorts it in about n log n, not n², and drops the
+  -- entries recorded first.  The stamps are handed out shuffled, so the
+  -- order has to come from them.
+  let n := 60000
+  let sameSecond (failures : Nat) : IO (Std.HashMap Key Entry) := do
+    let mut m : Std.HashMap Key Entry := {}
+    for i in [0:n] do
+      m := m.insert { hi := i.toUInt64, lo := 7 }
+        { failures, lastFailure := 5000, stamp := (i * 7919) % n + 1, cap := 60 }
+    return m
+  let fresh : Key := { hi := n.toUInt64, lo := 7 }
+  for (label, failures, first) in [("main table", 1, p.dropsBefore 5000),
+      ("table of marks", 1, p.dropsMarkBefore 5000),
+      ("table of waiting entries", 9, p.dropsBefore 5000)] do
+    let out ← IO.mkRef (∅ : Std.HashMap Key Entry)
+    let m ← sameSecond failures
+    let t0 ← IO.monoMsNow
+    -- Through a ref, so that the sort runs between the two clock readings.
+    out.set (evict m [fresh] n first)
+    let t1 ← IO.monoMsNow
+    let kept ← out.get
+    let size := kept.size
+    check s!"a full {label} from one second makes room quickly" (t1 - t0 < 10000)
+      s!"{t1 - t0} ms"
+    checkEq s!"by dropping a quarter of it" size (n - n / 4)
+    check s!"those recorded first"
+      (kept.toList.all fun (_, e) => e.stamp > n / 4)
   -- Two overlapping marks on one key, taken back in either order.
   let entryOf (rl : RateLimiter) (k : Key) : IO (Option (Nat × Nat)) :=
     return (← rl.state.get).marked.get? k |>.map fun e => (e.failures, e.lastFailure)
