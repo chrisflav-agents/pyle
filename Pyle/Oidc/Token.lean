@@ -129,7 +129,8 @@ def refreshGrant (ctx : Ctx) (r : Req) (client : Store.Client)
   -- Rotation never extends the family past its absolute expiry.
   let cap := (← ctx.store.familyExpiry (tokenHash old)).getD (now + ctx.config.refreshTokenSeconds)
   match ← ctx.store.rotateRefreshToken (tokenHash old) (tokenHash new) client.id now
-      (min cap (now + ctx.config.refreshTokenSeconds)) with
+      (min cap (now + ctx.config.refreshTokenSeconds))
+      (some (ctx.config.sessionIdleSeconds, ctx.config.sessionAbsoluteSeconds)) with
   | .invalid => return oauthError "invalid_grant" "the refresh token is unknown or expired"
   | .reused =>
     Audit.log ctx r .refreshReuse .refused (detail := s!"refresh token reused by {client.id}")
