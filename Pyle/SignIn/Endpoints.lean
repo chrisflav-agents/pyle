@@ -350,8 +350,10 @@ code and a recovery code.  Fewer than two, or a body asking for more than
 `mfa`, is refused before anything is checked.
 
 Anyone may try any account here, so an attempt is counted against the
-account per client address (`Key.accountAt`) and against the address, which
-answer `429` when they must wait.  Every failed attempt, whichever factor
+account per client address (`Key.accountAt`) and per network
+(`Key.accountIn`: an IPv6 /48, an IPv4 /24) and against the address, which
+answer `429` when they must wait — before any factor is looked at, so that
+answer does not depend on them either.  Every failed attempt, whichever factor
 failed, also counts against the account's code key (`Key.codes`), from every
 address; while that key must wait (at most `codesMaxDelay`), an attempt fails
 as a wrong password does — the password is still hashed, its result unused —
@@ -376,8 +378,10 @@ def signInWithCodes : Handler := fun ctx r => do
     return Reply.error .badRequest "two_factors_required"
       "two of a password, a TOTP code and a recovery code are needed"
   unless Acr.mfa.satisfies want do return strongerRequired want
-  limited ctx r .signIn (some name) (accountKey := some (Key.accountAt name r.clientAddress))
-      (accountCap := ctx.limiter.policy.maxDelay) fun lim attempt => do
+  limited ctx r .signIn (some name)
+      (accountKeys := [Key.accountAt name r.clientAddress, Key.accountIn name r.clientAddress])
+      (accountCap := ctx.limiter.policy.maxDelay) (reserve := [Key.codes name])
+      fun lim attempt => do
     let user ← ctx.store.findUserByName name
     let user := user.filter (!·.disabled)
     let some mark ← lim.tryMark (Key.codes name) (← ctx.clock) lim.policy.codesMaxDelay

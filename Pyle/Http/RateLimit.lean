@@ -32,9 +32,18 @@ failures from being forgotten.
 SHA-256 of the normalised account name or address — so a long name costs no
 more than a short one.  Entries past `forgetAfter` are swept every
 `sweepInterval` seconds, and the table never holds more than `maxEntries`:
-when it is full, the oldest quarter is dropped.  Dropping an entry only ever
-forgets failures, so under a flood the limiter becomes more lenient, never
-stuck.
+when it is full, the oldest quarter of the entries that are not waiting is
+dropped.  An entry that is still waiting (`Policy.waiting`) is never dropped,
+since that would let whoever filled the table reset the keys that hold them
+back — an account's code key among them.  If every entry is waiting, the
+limiter fails closed for new keys only: an attempt that would need one is
+refused with `429` until the soonest wait is over, and nothing is recorded,
+while every key already in the table — the accounts and addresses being
+limited — goes on as before.  Refusing beats the alternatives: recording
+nothing would let new keys go unlimited, and dropping a waiting entry would
+undo the limit it holds.  It cannot last: no key can be added meanwhile, and
+an entry stops waiting at most `maxDelay` after its last failure, which needs
+an attempt to go ahead to be renewed.
 
 **Addresses.**  An IPv6 client is keyed by its /64, since one host is usually
 given a whole /64 and could otherwise rotate through it; an IPv4 address
@@ -44,7 +53,8 @@ written as an IPv4-mapped IPv6 one is keyed as the IPv4 address.
 from every address, so whoever can make it fail can make its owner wait; its
 delay is capped at `accountMaxDelay`.  Where anyone may try an account —
 signing in with codes — an attempt counts against the account per address
-(`Key.accountAt`) and against the address, which back off up to `maxDelay`;
+(`Key.accountAt`), against the account per network (`Key.accountIn`: an IPv6
+/48, an IPv4 /24) and against the address, which back off up to `maxDelay`;
 and every failed attempt, whichever factor failed, counts against the
 account's code key (`Key.codes`) from every address.  That key is never
 answered with `429`: while it must wait, an attempt is failed as a wrong
@@ -55,6 +65,10 @@ the same whether or not a password was right.  Its delay is capped at
 after its last evaluated attempt.  The trade-off: many addresses together can
 keep an account's code sign-in failing, in exchange for one evaluated guess
 per `codesMaxDelay` against its password at most; a passkey is not affected.
+The network count is what makes "many" mean many networks: without it a
+single /48, with its many /64s, could keep the code sign-in failing on its
+own.  Its cost is that an attacker inside the owner's own network can make
+the owner wait too, as one address can.
 
 The state is in memory.  A restart forgets it, which costs an attacker a
 restart they cannot cause; and a factor that can be guessed (TOTP) also has a
@@ -116,6 +130,13 @@ def Policy.waitCapped (p : Policy) (e : Entry) (now cap : Nat) : Nat :=
 A forgotten entry waits for nothing. -/
 def Policy.wait (p : Policy) (e : Entry) (now : Nat) : Nat :=
   p.waitCapped e now p.maxDelay
+
+/-- Whether entry `e` is still waiting at `now`: its back-off, capped at
+`maxDelay` whatever the key's own cap, has not run out.  Using the longest
+cap keeps an entry with a long count, as an account's code key builds up,
+for as long as its count matters, not merely as long as its own shorter
+wait. -/
+def Policy.waiting (p : Policy) (e : Entry) (now : Nat) : Bool := p.wait e now > 0
 
 /-- A limiter key: 16 bytes of a SHA-256, as two words. -/
 structure Key where
@@ -188,6 +209,12 @@ others. -/
 def Key.accountAt (name address : String) : Key :=
   ofName "account-at" (name.trimAscii.toString.toLower ++ " " ++ addressPrefix address)
 
+/-- The key for an account name tried from one network (`networkPrefix`: an
+IPv6 /48, an IPv4 /24): what one network does to one account, so that a
+network holding many /64s or addresses counts as one. -/
+def Key.accountIn (name address : String) : Key :=
+  ofName "account-in" (name.trimAscii.toString.toLower ++ " " ++ networkPrefix address)
+
 /-- The key for the code sign-ins of an account name, from every address:
 every failed one counts, whichever factor failed.  Only `/signin/codes`
 consults it, and never answers it with `429` (see the module docs). -/
@@ -207,19 +234,34 @@ structure State where
   /-- The stamp the next recorded failure gets; it only increases. -/
   nextStamp : Nat := 1
 
-/-- Drop forgotten entries, if a sweep is due; and if the table is full,
-the oldest quarter of what remains. -/
-def State.prune (p : Policy) (st : State) (now : Nat) : State := Id.run do
+/-- Drop forgotten entries, if a sweep is due; and if the table has no room
+for `incoming` more, the oldest quarter (and at least enough to make room) of
+the entries that are not waiting.  An entry that is waiting is never dropped,
+so the table may stay full (`State.hasRoom`). -/
+def State.prune (p : Policy) (st : State) (now : Nat) (incoming : Nat := 1) : State := Id.run do
   let mut st := st
-  if st.lastSweep + p.sweepInterval ≤ now || st.entries.size ≥ p.maxEntries then
+  let full (st : State) := st.entries.size + incoming > p.maxEntries
+  if st.lastSweep + p.sweepInterval ≤ now || full st then
     let live := st.entries.filter fun _ e => e.lastFailure + p.forgetAfter > now
     st := { st with entries := live, lastSweep := now }
-  if st.entries.size ≥ p.maxEntries then
-    let byAge := st.entries.toArray.qsort (fun a b => a.2.lastFailure < b.2.lastFailure)
-    let drop := max 1 (st.entries.size / 4)
-    let kept := (byAge.extract 0 drop).foldl (fun m (k, _) => m.erase k) st.entries
+  if full st then
+    let idle := st.entries.toArray.filter (fun (_, e) => !p.waiting e now)
+      |>.qsort (fun a b => a.2.lastFailure < b.2.lastFailure)
+    let drop := max (st.entries.size + incoming - p.maxEntries) (st.entries.size / 4)
+    let kept := (idle.extract 0 drop).foldl (fun m (k, _) => m.erase k) st.entries
     st := { st with entries := kept }
   return st
+
+/-- Whether the table has room for the keys in `keys` it does not hold yet. -/
+def State.hasRoom (p : Policy) (st : State) (keys : List Key) : Bool :=
+  st.entries.size + (keys.eraseDups.filter (!st.entries.contains ·)).length ≤ p.maxEntries
+
+/-- How long until the soonest entry stops waiting, at least a second: when
+the table is full of waiting entries, how long until one can be dropped. -/
+def State.soonestFree (p : Policy) (st : State) (now : Nat) : Nat :=
+  max 1 (st.entries.fold (init := p.maxDelay) fun m _ e =>
+    let w := p.wait e now
+    if w > 0 then min m w else m)
 
 /-- Record one failure against `k` at `now`. -/
 def State.fail (p : Policy) (st : State) (k : Key) (now : Nat) : State :=
@@ -244,8 +286,8 @@ def RateLimiter.new (policy : Policy := {}) : IO RateLimiter :=
 /-- Permission to make one attempt, with a failure already recorded for it.
 Hand it to `RateLimiter.succeed` if the attempt succeeds; drop it otherwise. -/
 structure Attempt where
-  /-- The account key, if the attempt named one. -/
-  account : Option Key
+  /-- The account keys: none if the attempt named no account. -/
+  accounts : List Key
   /-- The client key. -/
   client : Key
   /-- The client key's entry before the provisional failure, if it had one. -/
@@ -253,58 +295,62 @@ structure Attempt where
   /-- The stamp of the client key's entry the provisional failure left. -/
   clientStamp : Nat := 0
 
-/-- Ask to make an attempt, counted against `account` (any key; its delay
-capped at `accountCap`) and the client address.  If either must still wait,
-the longer wait in seconds, and nothing is recorded.  Otherwise a failure is
-recorded against both — in the same atomic step as the check — and the
+/-- Ask to make an attempt, counted against `accounts` (any keys; their
+delay capped at `accountCap`) and the client address.  If any must still
+wait, the longest wait in seconds, and nothing is recorded.  If the table
+has no room for the keys it does not hold yet — `reserve`, keys the attempt
+may go on to record (`tryMark`), among them — the wait until it may have
+(`State.soonestFree`), and nothing is recorded.  Otherwise a failure is
+recorded against each — in the same atomic step as the check — and the
 attempt may go ahead. -/
-def RateLimiter.tryAcquireKey (rl : RateLimiter) (account : Option Key) (client : String)
-    (now accountCap : Nat) : IO (Except Nat Attempt) :=
+def RateLimiter.tryAcquireKeys (rl : RateLimiter) (accounts : List Key) (client : String)
+    (now accountCap : Nat) (reserve : List Key := []) : IO (Except Nat Attempt) :=
   rl.state.modifyGet fun st =>
     let p := rl.policy
-    let st := st.prune p now
     let ck := Key.client client
+    let keys := accounts ++ [ck] ++ reserve
+    let st := st.prune p now (incoming := keys.length)
     let waitOf (k : Key) (cap : Nat) := (st.entries.get? k).elim 0 (p.waitCapped · now cap)
-    let wait := max (waitOf ck p.maxDelay) ((account.map (waitOf · accountCap)).getD 0)
+    let wait := accounts.foldl (fun w k => max w (waitOf k accountCap)) (waitOf ck p.maxDelay)
     if wait > 0 then (.error wait, st)
+    else if !st.hasRoom p keys then (.error (st.soonestFree p now), st)
     else
       let before := st.entries.get? ck
-      let st := (account.toList ++ [ck]).foldl (init := st) fun st k => st.fail p k now
-      (.ok { account, client := ck, clientBefore := before,
+      let st := (accounts ++ [ck]).foldl (init := st) fun st k => st.fail p k now
+      (.ok { accounts, client := ck, clientBefore := before,
              clientStamp := (st.entries.get? ck).elim 0 (·.stamp) }, st)
 
 /-- Ask to make an attempt, counted against the account name, if the attempt
 names one (`Key.account`, its delay capped at `accountMaxDelay`), and the
-client address (`tryAcquireKey`). -/
+client address (`tryAcquireKeys`). -/
 def RateLimiter.tryAcquire (rl : RateLimiter) (account : Option String) (client : String)
     (now : Nat) : IO (Except Nat Attempt) :=
-  rl.tryAcquireKey (account.map Key.account) client now rl.policy.accountMaxDelay
+  rl.tryAcquireKeys (account.map Key.account).toList client now rl.policy.accountMaxDelay
 
 /-- Take back a provisional failure against `k`, which left the entry with
 `stamp` and found `before` there.  If the entry is still the one it left — the
-same stamp, not merely the same count and time — it goes back to what it was
-before, time included; if another failure has been counted since, only the
-count is taken back. -/
+same stamp, not merely the same count and time — it goes back to the time
+and stamp it had before; if another failure has been counted since, it keeps
+the later time.  Either way only one failure is taken from the count, which
+may have lost others since `before` was read (an overlapping attempt that
+succeeded first), and an entry left with none is dropped.  The time it is left
+with is never earlier than that of the failures it still counts. -/
 def State.takeBack (st : State) (k : Key) (before : Option Entry) (stamp : Nat) : State :=
   let entries := match st.entries.get? k with
     | some e =>
-      if e.stamp == stamp then
-        match before with
-        | some b => st.entries.insert k b
-        | none => st.entries.erase k
-      else if e.failures ≤ 1 then st.entries.erase k
-      else st.entries.insert k { e with failures := e.failures - 1 }
+      if e.failures ≤ 1 then st.entries.erase k
+      else
+        let e := if e.stamp == stamp then before.getD e else e
+        st.entries.insert k { e with failures := e.failures - 1 }
     | none => st.entries
   { st with entries }
 
-/-- An attempt succeeded: clear the account's count, and take back the
+/-- An attempt succeeded: clear the account's counts, and take back the
 provisional failure from the address, leaving its earlier ones
 (`State.takeBack`). -/
 def RateLimiter.succeed (rl : RateLimiter) (a : Attempt) : IO Unit :=
   rl.state.modify fun st =>
-    let st := match a.account with
-      | some k => { st with entries := st.entries.erase k }
-      | none => st
+    let st := { st with entries := a.accounts.foldl (·.erase ·) st.entries }
     st.takeBack a.client a.clientBefore a.clientStamp
 
 /-- A provisional failure recorded against one key (`RateLimiter.tryMark`). -/
@@ -318,14 +364,16 @@ structure Mark where
 
 /-- If `k` need not wait (its delay capped at `cap`), record a provisional
 failure against it, in the same atomic step as the check, and return it;
-otherwise record nothing.  Hand the mark to `RateLimiter.unmark` if the
+otherwise record nothing.  A new key the table has no room for counts as one
+that must wait (fail closed, as in `tryAcquireKeys`, which can reserve the
+room beforehand).  Hand the mark to `RateLimiter.unmark` if the
 attempt succeeds. -/
 def RateLimiter.tryMark (rl : RateLimiter) (k : Key) (now cap : Nat) : IO (Option Mark) :=
   rl.state.modifyGet fun st =>
     let p := rl.policy
     let st := st.prune p now
     let before := st.entries.get? k
-    if before.elim 0 (p.waitCapped · now cap) > 0 then (none, st)
+    if before.elim 0 (p.waitCapped · now cap) > 0 || !st.hasRoom p [k] then (none, st)
     else
       let st := st.fail p k now
       (some { key := k, before, stamp := (st.entries.get? k).elim 0 (·.stamp) }, st)
