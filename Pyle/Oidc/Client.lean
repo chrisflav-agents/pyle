@@ -64,16 +64,46 @@ def newClient (id name : String) (redirectUris scopes : List String) (isPublic :
   return ({ id, name, secretHash := secret.map tokenHash, redirectUris, scopes, created := now },
     secret)
 
+/-- What `revokeGrantsIn` removed. -/
+structure Revoked where
+  /-- Refresh-token families revoked. -/
+  families : Nat
+  /-- Authorization codes deleted. -/
+  codes : Nat
+  /-- Device codes deleted, pending or approved. -/
+  deviceCodes : Nat
+  deriving Repr, DecidableEq
+
+/-- Delete everything issued to a client that its authentication was needed
+to redeem: its authorization codes, its device codes (pending or approved),
+and its refresh tokens, whose families are recorded in `revoked_families` so
+that nothing is added to them again.  On the connection, in the caller's
+transaction. -/
+def revokeGrantsIn (c : SQLite) (id : String) (now : Nat) : IO Revoked := do
+  let families ← query c "SELECT DISTINCT family FROM refresh_tokens WHERE client_id = ?" #[id]
+    (colBlob · 0)
+  for f in families do
+    discard <| exec c
+      "INSERT OR IGNORE INTO revoked_families (family, revoked) VALUES (?, ?)" #[f, now]
+    discard <| exec c "DELETE FROM refresh_tokens WHERE family = ?" #[f]
+  let codes ← exec c "DELETE FROM codes WHERE client_id = ?" #[id]
+  let deviceCodes ← exec c "DELETE FROM device_codes WHERE client_id = ?" #[id]
+  return { families := families.size, codes, deviceCodes }
+
 /-- Register a client, or replace the one with the same identifier — what
 `pyle client add` does, so that registering a client again gives it a new
-secret.  Returns the new secret for a confidential client — to be shown
+secret.  Replacing a client also revokes what was issued to it
+(`revokeGrantsIn`), since the new registration's authentication is not the
+old one's.  Returns the new secret for a confidential client — to be shown
 once, as it is stored only as a hash — and `none` for a public one. -/
 def registerClient (store : Store) (id name : String) (redirectUris scopes : List String)
     (isPublic : Bool) (settings : ClientSettings) (now : Nat) : IO (Option String) := do
   let (client, secret) ← newClient id name redirectUris scopes isPublic settings now
   let settings := { settings with requiredGroups := settings.requiredGroups.eraseDups }
+  let replaced := (← store.findClient id).isSome
   store.putClient client
   discard <| store.setClientSettings id settings
+  if replaced then discard <| store.atomically fun c => revokeGrantsIn c id now
   return secret
 
 /-- Register a client only if its id is not taken, checked as

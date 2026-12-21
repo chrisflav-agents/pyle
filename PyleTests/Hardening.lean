@@ -701,6 +701,27 @@ def rotationRaceTests : IO Unit := do
     check "a 0400 key file is replaced, with a warning"
       ((← keyConsistent ctx.store path) && rot.newId != rot.oldId)
 
+/-- Registering a client again, as `pyle client add` does, revokes what was
+issued to it under its old registration. -/
+def reRegisterTests : IO Unit := withCtx fun ctx _ => do
+  group "clients: registering again"
+  let alice ← ctx.store.addUser "alice" ["admin"] 1
+  discard <| addClients ctx
+  let some offSecret ← registerClient ctx.store "offline" "Offline" [appRedirect]
+      ["openid", "offline_access"] false {} 1
+    | check "an offline client" false
+  let s ← signedIn ctx alice
+  let t ← exchange ctx (← obtainCode ctx s "offline" (scope := "openid offline_access"))
+    offSecret (client := "offline")
+  let rt := (jsonStr t "refresh_token").getD ""
+  check "a refresh token" (!rt.isEmpty)
+  discard <| registerClient ctx.store "offline" "Offline" [appRedirect]
+    ["openid", "offline_access"] true {} 2
+  let r ← postForm ctx "/token" [("grant_type", "refresh_token"), ("refresh_token", rt),
+    ("client_id", "offline")]
+  checkEq "the old refresh token is refused once the client is public" (jsonStr r "error")
+    (some "invalid_grant")
+
 /-- Every test of this module. -/
 def hardeningTests : IO Unit := do
   rotationTests
@@ -711,5 +732,6 @@ def hardeningTests : IO Unit := do
   revokeTests
   disableTests
   userRemoveTests
+  reRegisterTests
 
 end PyleTests
