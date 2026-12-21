@@ -840,6 +840,11 @@ def selfContainedTests : IO Unit := withCtx fun ctx clock => do
     return (← postJson ctx "/signin/webauthn/finish" (Json.mkObj [("credential", cred)])).status.toCode
   checkEq "a challenge is answered once" (← finish first) 200
   checkEq "and not a second time, even by a fresh assertion" (← finish again) 401
+  let some used := (opts.getObjValAs? String "challenge").toOption.bind Base64Url.decode
+    | check "a challenge" false
+  check "naming it for another purpose does not undo its use"
+    ((← ctx.store.consumeChallenge used .stepUp (← clock.get)).isNone &&
+      !(← ctx.store.spendChallenge used ((← clock.get) + 60)))
   let some ch := (opts.getObjValAs? String "challenge").toOption.bind Base64Url.decode
     | check "a challenge" false
   let forged := ch.set! 30 (ch.get! 30 ^^^ 1)
