@@ -721,6 +721,10 @@ def reRegisterTests : IO Unit := withCtx fun ctx _ => do
     ("client_id", "offline")]
   checkEq "the old refresh token is refused once the client is public" (jsonStr r "error")
     (some "invalid_grant")
+  for uri in ["javascript:alert(1)", "JavaScript://x/%0aalert(1)", "data:text/html,x",
+      "vbscript:x", "file:///etc/passwd", "blob:https://a.example/x"] do
+    check s!"{uri} is not a redirect URI" !(Oidc.validRedirectUri uri)
+  check "a private-use scheme still is" (Oidc.validRedirectUri "com.example.app:/callback")
 
 /-- Every test of this module. -/
 def hardeningTests : IO Unit := do

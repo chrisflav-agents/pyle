@@ -41,12 +41,14 @@ def uriHost (uri : String) : Option String := do
 /-- Whether a redirect URI may be registered (RFC 6749 §3.1.2, RFC 8252): an
 absolute URI with no fragment, and `http` only for the loopback interface.  A
 private-use scheme (`com.example.app:/callback`) is accepted for native
-clients. -/
+clients; the schemes a browser runs or renders in place rather than
+navigating to (`javascript`, `data`, `vbscript`, `file`, `blob`) are not. -/
 def validRedirectUri (uri : String) : Bool :=
   let scheme := (uri.splitOn ":").headD ""
   !uri.contains '#' && !uri.any Char.isWhitespace && uri.contains ':' && !scheme.isEmpty &&
     scheme.all (fun c => c.isAlphanum || c == '+' || c == '-' || c == '.') &&
     (scheme.front.isAlpha) &&
+    !["javascript", "data", "vbscript", "file", "blob"].contains scheme.toLower &&
     (scheme != "http" ||
       (uriHost uri).any fun h => h == "localhost" || h == "127.0.0.1" || h == "[::1]") &&
     (scheme != "https" || (uriHost uri).any (!·.isEmpty))
