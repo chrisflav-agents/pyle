@@ -606,19 +606,33 @@ structure TotpLock where
 code is checked against, so this bounds the work one sign-in does. -/
 def maxTotpApps : Nat := 5
 
-/-- Add an authenticator app, unless the user has `maxTotpApps` already;
-`none` then.  The secret is sealed by `sealFor`, which is given the new row's
-id, so that the sealed secret can be bound to its row; the count, the row and
-its secret are written in one transaction.  `lastStep` is the step of the
-code that confirmed it, which is then used up.  `keyId` is the fingerprint of
-the root key `sealFor` seals under; the transaction refuses it if that is no
-longer the recorded one (`requireRootKeyIn`). -/
-def Store.addTotpApp (s : Store) (user : UserId) (name : String) (lastStep : Option Nat)
-    (now : Nat) (keyId : ByteArray) (sealFor : Int → IO ByteArray) : IO (Option TotpApp) :=
+/-- What adding an authenticator app came to. -/
+inductive TotpAddition where
+  /-- The app was stored. -/
+  | added (app : TotpApp)
+  /-- The user has `maxTotpApps` already. -/
+  | full
+  /-- One of the user's apps already has this secret. -/
+  | duplicate
+
+/-- Add an authenticator app, unless the user has `maxTotpApps` already, or
+`sameSecret` says one of their apps already holds the secret being added — so
+a secret pending set-up is stored at most once, however often its
+confirmation is sent.  The secret is sealed by `sealFor`, which is given the
+new row's id, so that the sealed secret can be bound to its row; the check,
+the count, the row and its secret are written in one transaction.  `lastStep`
+is the step of the code that confirmed it, which is then used up.  `keyId` is
+the fingerprint of the root key `sealFor` seals under; the transaction refuses
+it if that is no longer the recorded one (`requireRootKeyIn`). -/
+def Store.addTotpAppOnce (s : Store) (user : UserId) (name : String) (lastStep : Option Nat)
+    (now : Nat) (keyId : ByteArray) (sealFor : Int → IO ByteArray)
+    (sameSecret : TotpApp → Bool := fun _ => false) : IO TotpAddition :=
     s.atomically fun c => do
   requireRootKeyIn c keyId
-  let n ← queryOne c "SELECT COUNT(*) FROM totp_apps WHERE user_id = ?" #[user] (colNat · 0)
-  if n.getD 0 ≥ maxTotpApps then return none
+  let apps ← query c s!"SELECT {totpAppColumns} FROM totp_apps WHERE user_id = ?" #[user]
+    readTotpApp
+  if apps.any sameSecret then return .duplicate
+  if apps.size ≥ maxTotpApps then return .full
   let some id ← queryOne c
       "INSERT INTO totp_apps (user_id, name, secret, last_step, created) \
         VALUES (?, ?, X'', ?, ?) RETURNING id"
@@ -626,7 +640,15 @@ def Store.addTotpApp (s : Store) (user : UserId) (name : String) (lastStep : Opt
     | throw (.userError "store: the new authenticator app was not returned")
   let sealedSecret ← sealFor id
   discard <| exec c "UPDATE totp_apps SET secret = ? WHERE id = ?" #[sealedSecret, id]
-  return some { id, user, name, sealedSecret, lastStep, created := now, lastUsed := none }
+  return .added { id, user, name, sealedSecret, lastStep, created := now, lastUsed := none }
+
+/-- Add an authenticator app, unless the user has `maxTotpApps` already;
+`none` then.  As `addTotpAppOnce`, without the check for a stored secret. -/
+def Store.addTotpApp (s : Store) (user : UserId) (name : String) (lastStep : Option Nat)
+    (now : Nat) (keyId : ByteArray) (sealFor : Int → IO ByteArray) : IO (Option TotpApp) := do
+  match ← s.addTotpAppOnce user name lastStep now keyId sealFor with
+  | .added app => return some app
+  | _ => return none
 
 /-- A user's authenticator apps, oldest first. -/
 def Store.listTotpApps (s : Store) (user : UserId) : IO (Array TotpApp) := s.run fun c =>

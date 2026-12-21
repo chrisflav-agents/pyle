@@ -310,11 +310,22 @@ def totpConfirm : Handler := fun ctx r => withStepUp ctx r fun s j => do
     let n := (← ctx.store.listTotpApps u.id).size
     let name := appName ((strField j "name").filter (!·.trimAscii.isEmpty) <|>
       (if p.name.isEmpty then none else some p.name)) n
-    let some app ← ctx.store.addTotpApp u.id name (some step) now (Store.rootKeyId ctx.rootKey)
-        (Secrets.sealTotpApp ctx.rootKey u.id · p.secret)
-      | Audit.log ctx r .register .refused (userName := some u.name) (factor := some "totp")
+    let same (a : Store.TotpApp) : Bool :=
+      match Secrets.openTotpApp ctx.rootKey u.id a.id a.sealedSecret a.legacyAd with
+      | .ok secret => secret == p.secret
+      | .error _ => false
+    let app ← match ← ctx.store.addTotpAppOnce u.id name (some step) now
+        (Store.rootKeyId ctx.rootKey) (Secrets.sealTotpApp ctx.rootKey u.id · p.secret) same with
+      | .added app => pure app
+      | .full =>
+        Audit.log ctx r .register .refused (userName := some u.name) (factor := some "totp")
           (detail := s!"already {maxTotpApps} authenticator apps")
         return tooManyApps
+      | .duplicate =>
+        Audit.log ctx r .register .refused (userName := some u.name) (factor := some "totp")
+          (detail := "the set-up was already confirmed")
+        return Reply.error .conflict "already_confirmed"
+          "this set-up was already confirmed; start a new one to add another app"
     Audit.log ctx r .register .success (userName := some u.name) (factor := appFactor app.id)
       (detail := s!"authenticator app '{name}' added")
     return .json (Json.mkObj [("id", toJson app.id), ("name", name)]) .created
