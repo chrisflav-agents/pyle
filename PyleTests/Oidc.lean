@@ -515,6 +515,12 @@ def rpLogoutTests : IO Unit := withCtx fun ctx _ => do
   checkEq "a client_id that is not the hint's audience is refused" r.status.toCode 400
   let r ← get ctx s!"/end_session?{queryString [("id_token_hint", "a.b.c")]}" cookie
   checkEq "a hint pyle did not sign is refused" r.status.toCode 400
+  let r ← get ctx s!"/end_session?{queryString [("client_id", "no-such-client")]}" cookie
+  checkEq "a client pyle does not know is refused" r.status.toCode 400
+  let r ← postForm ctx "/end_session/confirm" [("client_id", "no-such-client")] sameOrigin
+    (cookie := some cookie)
+  checkEq "on confirmation too" r.status.toCode 400
+  check "and the session stays" ((← Session.current ctx (withCookie cookie)).isSome)
   let crossSite ← postForm ctx "/end_session/confirm" [("client_id", "app")]
     [("Origin", "https://evil.example")] (cookie := some cookie)
   checkEq "a cross-site confirmation is refused" crossSite.status.toCode 403

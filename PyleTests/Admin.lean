@@ -533,7 +533,20 @@ def adminClientTests : IO Unit := withCtx fun ctx _ => do
       Acr.phrh, ["https://wiki.example.org/"])
   check "and the secret stays" (c2.secretHash == c.secretHash)
   check "audited with the old and the new" (← audited ctx "root" "client-changed" "success"
-    "client wiki: name: \"<b>Wiki</b>\" -> \"Wiki\"; redirect URIs: https://wiki.example.org/cb ->")
+    "client wiki: name: \"<b>Wiki</b>\" -> \"Wiki\"")
+  check "each change in an entry of its own" (← audited ctx "root" "client-changed" "success"
+    "client wiki: redirect URI added: https://wiki.example.org/cb2")
+  checkEq "a name longer than the limit is refused"
+    (← adminPost ctx "/admin/clients/update" [("id", "wiki"),
+      ("name", String.ofList (List.replicate (Oidc.maxClientNameLength + 1) 'n'))] rid).status.toCode
+    400
+  checkEq "and so is a name with a bidirectional control"
+    (← adminPost ctx "/admin/clients/update" [("id", "wiki"), ("name", "Wiki\u202e")] rid).status.toCode
+    400
+  checkEq "and a redirect URI longer than the limit"
+    (← adminPost ctx "/admin/clients/update" [("id", "wiki"), ("redirectUris",
+      toJson ["https://wiki.example.org/" ++ String.ofList (List.replicate 600 'x')])]
+      rid).status.toCode 400
   checkEq "a bad redirect URI is refused"
     (← adminPost ctx "/admin/clients/update" [("id", "wiki"),
       ("redirectUris", toJson ["javascript:alert(1)#"])] rid).status.toCode 400

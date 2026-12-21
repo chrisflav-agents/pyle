@@ -1,4 +1,5 @@
 import Pyle.Http.Router
+import Pyle.Text
 
 /-!
 # The audit log
@@ -244,10 +245,10 @@ def readEntry (st : SQLite.Stmt) : IO Entry := do
 /-- What is logged in place of a user name that is not a valid one. -/
 def invalidUserName : String := "<invalid user name>"
 
-/-- A field without control characters, at most `max` characters long. -/
-def clean (max : Nat) (s : String) : String :=
-  (String.ofList (s.toList.filter fun c => c.toNat ≥ 0x20 && c.toNat != 0x7f)).take max
-    |>.toString
+/-- A field with only printable characters (`Text.printable`), at most `max`
+characters long, ending with `Text.truncationMarker` if it was cut
+(`Text.clean`). -/
+abbrev clean (max : Nat) (s : String) : String := Text.clean max s
 
 /-- The longest `detail` kept: room for an email-address change, old and new
 address at their longest (`"email: <254> -> <254>"`). -/

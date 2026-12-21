@@ -318,7 +318,7 @@ def declaredClient (resolve : String → System.FilePath) (id : String) :
       | throw s!"{what} needs 'redirectUris', an array of strings"
     let postLogoutUris ← field "postLogoutUris" [] asStrs "an array of strings"
     let scopes ← field "scopes" Oidc.defaultScopes asStrs "an array of strings"
-    if let some why := Oidc.clientProblem redirectUris postLogoutUris scopes then
+    if let some why := Oidc.clientProblem name redirectUris postLogoutUris scopes then
       throw s!"{what}: {why}"
     let isPublic ← field "public" false asBool "true or false"
     let rs256 ← field "rs256" false asBool "true or false"

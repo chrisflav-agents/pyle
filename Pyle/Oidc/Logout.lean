@@ -82,7 +82,8 @@ structure LogoutRequest where
   /-- The relying party's `state`, to hand back. -/
   state : Option String
 
-/-- Check a logout request's parameters. -/
+/-- Check a logout request's parameters.  A client it names, by `client_id`
+or through the ID token, must be one pyle has registered. -/
 def checkLogout (ctx : Ctx) (ps : List (String × String)) : IO (Except String LogoutRequest) := do
   let hinted ← match lookupOnce ps "id_token_hint" with
     | none => pure none
@@ -97,6 +98,9 @@ def checkLogout (ctx : Ctx) (ps : List (String × String)) : IO (Except String L
     | some (some a), none => pure (some a)
     | some none, _ => return .error "The ID token in the sign-out request names no client."
     | none, g => pure g
+  if let some c := client then
+    if (← ctx.store.findClient c).isNone then
+      return .error "The sign-out request names a client pyle does not know."
   let redirect ← match lookupOnce ps "post_logout_redirect_uri" with
     | none => pure none
     | some uri =>

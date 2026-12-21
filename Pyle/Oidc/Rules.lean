@@ -1,10 +1,12 @@
+import Pyle.Text
+
 /-!
 # What a client may be registered with
 
 The rules a client's identifier, redirect URIs and scopes follow, wherever
 the client comes from: `pyle client add`, the administration pages, or the
 `clients` of the configuration file (`Config.DeclaredClient`).  They are pure
-and import nothing of pyle, so that the configuration can be checked by the
+and import nothing of pyle but `Pyle.Text`, so that the configuration can be checked by the
 same rules when it is read, before anything else of pyle is loaded.
 -/
 
@@ -38,14 +40,24 @@ def uriHost (uri : String) : Option String := do
     return ((hostPort.splitOn "]").headD "") ++ "]"
   return (hostPort.splitOn ":").headD ""
 
-/-- Whether a redirect URI may be registered (RFC 6749 §3.1.2, RFC 8252): an
-absolute URI with no fragment, and `http` only for the loopback interface.  A
+/-- The longest redirect or post-logout URI a client may register. -/
+def maxRedirectUriLength : Nat := 512
+
+/-- The most redirect URIs, and the most post-logout URIs, a client may
+register. -/
+def maxRedirectUris : Nat := 16
+
+/-- The longest name a client may have. -/
+def maxClientNameLength : Nat := 128
+
+/-- Whether a redirect URI may be registered (RFC 6749 §3.1.2, RFC 8252): at
+most `maxRedirectUriLength` characters, an absolute URI with no fragment, and `http` only for the loopback interface.  A
 private-use scheme (`com.example.app:/callback`) is accepted for native
 clients; the schemes a browser runs or renders in place rather than
 navigating to (`javascript`, `data`, `vbscript`, `file`, `blob`) are not. -/
 def validRedirectUri (uri : String) : Bool :=
   let scheme := (uri.splitOn ":").headD ""
-  !uri.contains '#' && !uri.any Char.isWhitespace && uri.contains ':' && !scheme.isEmpty &&
+  uri.length ≤ maxRedirectUriLength && !uri.contains '#' && !uri.any Char.isWhitespace && uri.contains ':' && !scheme.isEmpty &&
     scheme.all (fun c => c.isAlphanum || c == '+' || c == '-' || c == '.') &&
     (scheme.front.isAlpha) &&
     !["javascript", "data", "vbscript", "file", "blob"].contains scheme.toLower &&
@@ -53,16 +65,24 @@ def validRedirectUri (uri : String) : Bool :=
       (uriHost uri).any fun h => h == "localhost" || h == "127.0.0.1" || h == "[::1]") &&
     (scheme != "https" || (uriHost uri).any (!·.isEmpty))
 
-/-- What is wrong with a client's redirect URIs, post-logout addresses and
-scopes, if anything: it needs at least one redirect URI, each of them and
-each post-logout address must be acceptable (`validRedirectUri`), and the
-scopes must include `openid` and be all ones pyle knows
-(`scopesSupported`). -/
-def clientProblem (redirectUris postLogout scopes : List String) : Option String :=
-  if redirectUris.isEmpty then some "a client needs at least one redirect URI"
+/-- What is wrong with a client's name, redirect URIs, post-logout addresses
+and scopes, if anything: the name must be at most `maxClientNameLength`
+characters with only printable ones (`Text.printable`); it needs at least one
+redirect URI and at most `maxRedirectUris` of each kind, each of them
+acceptable (`validRedirectUri`); and the scopes must include `openid` and be
+all ones pyle knows (`scopesSupported`). -/
+def clientProblem (name : String) (redirectUris postLogout scopes : List String) :
+    Option String :=
+  if name.length > maxClientNameLength then
+    some s!"a client's name has at most {maxClientNameLength} characters"
+  else if !name.all Text.printable then
+    some "a client's name has no control or formatting characters"
+  else if redirectUris.isEmpty then some "a client needs at least one redirect URI"
+  else if redirectUris.length > maxRedirectUris || postLogout.length > maxRedirectUris then
+    some s!"a client has at most {maxRedirectUris} redirect URIs and as many post-logout URIs"
   else match (redirectUris ++ postLogout).find? (!validRedirectUri ·) with
-  | some u => some s!"'{u}' is not an acceptable redirect URI (absolute, no fragment, \
-      http only for the loopback)"
+  | some u => some s!"'{Text.clean 80 u}' is not an acceptable redirect URI (absolute, at most \
+      {maxRedirectUriLength} characters, no fragment, http only for the loopback)"
   | none => match scopes.find? (!scopesSupported.contains ·) with
     | some s => some s!"'{s}' is not a scope pyle knows (it knows \
         {", ".intercalate scopesSupported})"

@@ -581,14 +581,13 @@ def updateClient : Handler := fun ctx r =>
   | .ok true =>
     let some after ← ctx.store.findClient id | return noSuchClient
     let afterGroups := ((← ctx.store.clientSettings id).getD {}).requiredGroups
+    let uriChanges (what : String) (before now : List String) : List String :=
+      (now.filter (!before.contains ·)).map (s!"{what} added: {·}") ++
+        (before.filter (!now.contains ·)).map (s!"{what} removed: {·}")
     let changes :=
       (if c.name != after.name then [s!"name: \"{c.name}\" -> \"{after.name}\""] else []) ++
-      (if c.redirectUris != after.redirectUris then
-        [s!"redirect URIs: {showList c.redirectUris " "} -> {showList after.redirectUris " "}"]
-        else []) ++
-      (if settings.postLogoutRedirectUris != postLogout then
-        [s!"post-logout URIs: {showList settings.postLogoutRedirectUris " "} -> \
-          {showList postLogout " "}"] else []) ++
+      uriChanges "redirect URI" c.redirectUris after.redirectUris ++
+      uriChanges "post-logout URI" settings.postLogoutRedirectUris postLogout ++
       (if c.scopes != after.scopes then
         [s!"scopes: {showList c.scopes " "} -> {showList after.scopes " "}"] else []) ++
       (if settings.minAcr != minAcr then
@@ -596,8 +595,10 @@ def updateClient : Handler := fun ctx r =>
       (if settings.requiredGroups != afterGroups then
         [s!"required groups: {showList settings.requiredGroups " "} -> \
           {showList afterGroups " "}"] else [])
-    unless changes.isEmpty do
-      audit ctx r admin .clientChanged .success s!"client {id}: {"; ".intercalate changes}"
+    -- One entry per change, so that no change is cut off by the length of
+    -- another.
+    for change in changes do
+      audit ctx r admin .clientChanged .success s!"client {id}: {change}"
     return .noContent
 
 /-- `POST /admin/clients/remove`: remove a client and its codes and tokens,

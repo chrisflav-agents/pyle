@@ -71,6 +71,11 @@ def sanitiseTests : IO Unit := withCtx fun ctx _ => do
   checkEq "control characters are removed" (e.clientAddress, e.detail) ("1.2.3.4", "abc")
   let e ← append s 3 { base with detail := String.ofList (List.replicate 10000 'd') }
   checkEq "fields are bounded" e.detail.length maxDetailLength
+  check "and a cut field says so" (e.detail.endsWith Text.truncationMarker)
+  let e ← append s 31 { base with detail := "a\u0085b\u009bc\u202ed\u2066e\u200bf\u2028g" }
+  checkEq "C1 controls and bidirectional and format characters are removed" e.detail "abcdefg"
+  let e ← append s 32 { base with detail := "naïve café" }
+  checkEq "other characters are kept" e.detail "naïve café"
   let e ← append s 4 { base with outcome := .success, userName := some "alice" }
   checkEq "a valid name is kept" e.userName (some "alice")
   checkEq "and the chain still verifies" (← verify s).toOption (some 4)
