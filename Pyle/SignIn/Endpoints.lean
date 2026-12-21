@@ -339,7 +339,13 @@ def beginStepUp : Handler := fun ctx r => do
 
 /-- `POST /signin/codes`: sign in, or step up, with two of a password, a TOTP
 code and a recovery code.  Fewer than two, or a body asking for more than
-`mfa`, is refused before anything is checked. -/
+`mfa`, is refused before anything is checked.
+
+Anyone may try any account here, so an attempt is counted against the
+account per client address (`Key.accountAt`) and against the address; the
+account's own count (`Key.account`, whose delay is capped) must not be
+waiting, and is added to only when a factor after the first fails — when
+whoever tries knows the first. -/
 def signInWithCodes : Handler := fun ctx r => do
   let j ← match jsonBody r with
     | .ok j => pure j
@@ -357,7 +363,16 @@ def signInWithCodes : Handler := fun ctx r => do
     return Reply.error .badRequest "two_factors_required"
       "two of a password, a TOTP code and a recovery code are needed"
   unless Acr.mfa.satisfies want do return strongerRequired want
-  limited ctx r .signIn (some name) fun lim attempt => do
+  -- Counted per account and address; the account's own count is only
+  -- checked here, and only added to once a first factor has checked out.
+  let wait ← ctx.limiter.accountWait name (← ctx.clock)
+  if wait > 0 then
+    Audit.log ctx r .signIn .refused (userName := some name) (detail := "rate limited")
+    return rateLimited wait
+  let first := if extras.password.isSome then "password"
+    else if extras.recovery.isSome then "recovery" else "totp"
+  limited ctx r .signIn (some name) (accountKey := some (Key.accountAt name r.clientAddress))
+      (accountCap := ctx.limiter.policy.maxDelay) fun lim attempt => do
     let user ← ctx.store.findUserByName name
     let some user := user.filter (!·.disabled)
       | if let some p := extras.password then discard <| checkPassword ctx none p
@@ -365,6 +380,7 @@ def signInWithCodes : Handler := fun ctx r => do
         return authenticationFailed
     match ← checkExtras ctx r user extras with
     | .error (f, why) =>
+      if f != first then lim.failAccount name (← ctx.clock)
       Audit.log ctx r .signIn .failure (userName := some name) (factor := some f) (detail := why)
       return authenticationFailed
     | .ok factors =>
@@ -376,7 +392,9 @@ def signInWithCodes : Handler := fun ctx r => do
         Audit.log ctx r .signIn .failure (userName := some name)
           (detail := s!"{want.identifier} asked for")
         return strongerRequired want
-      concludeAndRecord ctx r .signIn name sa ret false lim [attempt]
+      let reply ← concludeAndRecord ctx r .signIn name sa ret false lim [attempt]
+      if reply.status.toCode < 300 then lim.clearAccount name
+      return reply
 
 end SignIn
 end Pyle

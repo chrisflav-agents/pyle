@@ -563,12 +563,28 @@ def signInRateLimitTests : IO Unit := withCtx fun ctx _ => do
   let other ← signInVia ctx k (client := "192.0.2.2")
   checkEq "another address is not affected" other.status.toCode 200
   check "the refusals are audited" ((← auditSummary ctx).contains ("sign-in", "refused"))
-  let codes ← (List.range 6).mapM fun i => do
+  let guess (client : String) (recovery : String := "AAAAA-AAAAA") : IO UInt16 := do
     let r ← postJson ctx "/signin/codes"
-      (Json.mkObj [("name", "frank"), ("totp", "123456"), ("recovery", "AAAAA-AAAAA")])
-      (client := s!"192.0.2.{10 + i}")
+      (Json.mkObj [("name", "frank"), ("totp", "123456"), ("recovery", recovery)])
+      (client := client)
     return r.status.toCode
-  checkEq "an account is limited across addresses" codes [401, 401, 401, 401, 429, 429]
+  let one ← (List.range 6).mapM fun _ => guess "192.0.2.10"
+  checkEq "one address trying one account is limited" one [401, 401, 401, 401, 429, 429]
+  let many ← (List.range 6).mapM fun i => guess s!"198.18.{i}.1"
+  checkEq "but cannot hold the account back from other addresses" many
+    [401, 401, 401, 401, 401, 401]
+  checkEq "nor can many addresses failing a first factor" (← guess "198.18.9.1") 401
+  -- Once a first factor checks out, failures count against the account itself.
+  let codes ← Factor.RecoveryCode.generate
+  ctx.store.setRecoveryCodes frank.id .empty
+    (codes.map (Factor.RecoveryCode.digest (SignIn.Secrets.recoveryKey ctx.rootKey)))
+  let known ← (List.range 6).mapM fun i => guess s!"203.0.{i}.1" (codes.headD "")
+  checkEq "a known first factor with wrong second ones is limited across addresses" known
+    [401, 401, 401, 401, 429, 429]
+  for _ in [0:20] do ctx.limiter.failAccount "frank" (← ctx.clock)
+  let wait ← ctx.limiter.accountWait "frank" (← ctx.clock)
+  check "and the account's own delay is capped"
+    (0 < wait && wait ≤ ctx.limiter.policy.accountMaxDelay) s!"{wait}"
 
 /-- Step-up, `max_age` and `acr=phr`. -/
 def stepUpTests : IO Unit := withCtx fun ctx clock => do

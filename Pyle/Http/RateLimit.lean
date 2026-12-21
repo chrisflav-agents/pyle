@@ -40,6 +40,13 @@ stuck.
 given a whole /64 and could otherwise rotate through it; an IPv4 address
 written as an IPv4-mapped IPv6 one is keyed as the IPv4 address.
 
+**Who can slow an account down.**  An account's own key counts failures
+from every address, so whoever can make it fail can make its owner wait.
+Where anyone may try an account — signing in with codes — an attempt counts
+against the account per address (`Key.accountAt`), and against the account's
+own key only once a first factor has checked out; and the delay of an
+account's own key is capped at `accountMaxDelay`.
+
 The state is in memory.  A restart forgets it, which costs an attacker a
 restart they cannot cause; and a factor that can be guessed (TOTP) also has a
 lock in the database (`Store.recordTotpFailure`) that survives one.
@@ -56,6 +63,10 @@ structure Policy where
   baseDelay : Nat := 1
   /-- The longest delay, in seconds. -/
   maxDelay : Nat := 900
+  /-- The longest delay of an account's own key (`Key.account`), in seconds:
+  shorter than `maxDelay`, since failures from anywhere count towards it, and
+  the account's owner must not be kept out for long by them. -/
+  accountMaxDelay : Nat := 60
   /-- Seconds without a failure after which a key is forgotten. -/
   forgetAfter : Nat := 3600
   /-- The most keys remembered at once. -/
@@ -82,11 +93,16 @@ def Policy.delay (p : Policy) (e : Entry) : Nat :=
   if e.failures ≤ p.freeFailures then 0
   else min p.maxDelay (p.baseDelay * 2 ^ (min 32 (e.failures - p.freeFailures - 1)))
 
+/-- How many seconds from `now` a key with entry `e` must still wait, or zero,
+the delay capped at `cap`.  A forgotten entry waits for nothing. -/
+def Policy.waitCapped (p : Policy) (e : Entry) (now cap : Nat) : Nat :=
+  if e.lastFailure + p.forgetAfter ≤ now then 0
+  else (e.lastFailure + min cap (p.delay e)) - now
+
 /-- How many seconds from `now` a key with entry `e` must still wait, or zero.
 A forgotten entry waits for nothing. -/
 def Policy.wait (p : Policy) (e : Entry) (now : Nat) : Nat :=
-  if e.lastFailure + p.forgetAfter ≤ now then 0
-  else (e.lastFailure + p.delay e) - now
+  p.waitCapped e now p.maxDelay
 
 /-- A limiter key: 16 bytes of a SHA-256, as two words. -/
 structure Key where
@@ -152,6 +168,13 @@ def Key.account (name : String) : Key := ofName "account" name.trimAscii.toStrin
 /-- The key for a client address. -/
 def Key.client (address : String) : Key := ofName "client" (addressPrefix address)
 
+/-- The key for an account name tried from one client address (an IPv6
+client's /64): what one address does to one account, counted apart from what
+others do to it, so that no address can slow down the account for the
+others. -/
+def Key.accountAt (name address : String) : Key :=
+  ofName "account-at" (name.trimAscii.toString.toLower ++ " " ++ addressPrefix address)
+
 /-- The keys a request counts against.  The account is optional because some
 endpoints check a factor before anyone has said who they are. -/
 def keysFor (account : Option String) (client : String) : List Key :=
@@ -212,25 +235,47 @@ structure Attempt where
   /-- The stamp of the client key's entry the provisional failure left. -/
   clientStamp : Nat := 0
 
-/-- Ask to make an attempt.  If any key of the request must still wait, the
-longest wait in seconds, and nothing is recorded.  Otherwise a failure is
-recorded against every key — in the same atomic step as the check — and the
+/-- Ask to make an attempt, counted against `account` (any key; its delay
+capped at `accountCap`) and the client address.  If either must still wait,
+the longer wait in seconds, and nothing is recorded.  Otherwise a failure is
+recorded against both — in the same atomic step as the check — and the
 attempt may go ahead. -/
-def RateLimiter.tryAcquire (rl : RateLimiter) (account : Option String) (client : String)
-    (now : Nat) : IO (Except Nat Attempt) :=
+def RateLimiter.tryAcquireKey (rl : RateLimiter) (account : Option Key) (client : String)
+    (now accountCap : Nat) : IO (Except Nat Attempt) :=
   rl.state.modifyGet fun st =>
     let p := rl.policy
     let st := st.prune p now
-    let keys := keysFor account client
-    let wait := keys.foldl (init := 0) fun w k =>
-      max w ((st.entries.get? k).elim 0 (p.wait · now))
+    let ck := Key.client client
+    let waitOf (k : Key) (cap : Nat) := (st.entries.get? k).elim 0 (p.waitCapped · now cap)
+    let wait := max (waitOf ck p.maxDelay) ((account.map (waitOf · accountCap)).getD 0)
     if wait > 0 then (.error wait, st)
     else
-      let ck := Key.client client
       let before := st.entries.get? ck
-      let st := keys.foldl (init := st) fun st k => st.fail p k now
-      (.ok { account := account.map Key.account, client := ck, clientBefore := before,
+      let st := (account.toList ++ [ck]).foldl (init := st) fun st k => st.fail p k now
+      (.ok { account, client := ck, clientBefore := before,
              clientStamp := (st.entries.get? ck).elim 0 (·.stamp) }, st)
+
+/-- Ask to make an attempt, counted against the account name, if the attempt
+names one (`Key.account`, its delay capped at `accountMaxDelay`), and the
+client address (`tryAcquireKey`). -/
+def RateLimiter.tryAcquire (rl : RateLimiter) (account : Option String) (client : String)
+    (now : Nat) : IO (Except Nat Attempt) :=
+  rl.tryAcquireKey (account.map Key.account) client now rl.policy.accountMaxDelay
+
+/-- How many seconds an account name must still wait (`Key.account`, capped
+at `accountMaxDelay`), without recording anything. -/
+def RateLimiter.accountWait (rl : RateLimiter) (name : String) (now : Nat) : IO Nat := do
+  let st ← rl.state.get
+  return (st.entries.get? (Key.account name)).elim 0
+    (rl.policy.waitCapped · now rl.policy.accountMaxDelay)
+
+/-- Record a failure against an account name (`Key.account`) alone. -/
+def RateLimiter.failAccount (rl : RateLimiter) (name : String) (now : Nat) : IO Unit :=
+  rl.state.modify fun st => (st.prune rl.policy now).fail rl.policy (Key.account name) now
+
+/-- Clear an account name's failures (`Key.account`). -/
+def RateLimiter.clearAccount (rl : RateLimiter) (name : String) : IO Unit :=
+  rl.state.modify fun st => { st with entries := st.entries.erase (Key.account name) }
 
 /-- An attempt succeeded: clear the account's count, and take back the
 provisional failure from the address, leaving its earlier ones.  If the
