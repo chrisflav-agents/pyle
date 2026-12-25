@@ -132,6 +132,25 @@ private def passwordTests : IO Unit := do
     for phc in reference do
       check s!"reference {phc.take 31}… accepts \"password\"" (← Password.verify phc "password")
       check s!"reference {phc.take 31}… refuses \"Password\"" !(← Password.verify phc "Password")
+    -- The production parameters (m=65536, t=3, p=4, a 16-byte salt and a
+    -- 32-byte tag), from an implementation independent of OpenSSL:
+    -- argon2-cffi 25.1.0 (bindings to phc-winner-argon2), with
+    --   argon2.low_level.hash_secret(b"correct horse battery staple",
+    --     bytes(range(16)), time_cost=3, memory_cost=65536, parallelism=4,
+    --     hash_len=32, type=argon2.low_level.Type.ID).decode()
+    -- A string of this shape is what the accounts table holds, so it must keep
+    -- verifying, and `hash` must keep writing exactly this encoding.
+    let pinned := "$argon2id$v=19$m=65536,t=3,p=4$AAECAwQFBgcICQoLDA0ODw" ++
+      "$hTsnKkTbFCHAKWJmmlXrCZTzyrOF7RxMeSU+7hm6tJ4"
+    let salt := ByteArray.mk (Array.range Password.saltLength |>.map (·.toUInt8))
+    let tag ← Password.argon2id "correct horse battery staple".toUTF8 salt Password.recommended
+      Password.tagLength
+    checkEq "pinned Argon2id: recomputed encoding" (Password.format Password.recommended salt tag)
+      pinned
+    check "pinned Argon2id: stored hash verifies"
+      (← Password.verify pinned "correct horse battery staple")
+    check "pinned Argon2id: wrong password refused"
+      !(← Password.verify pinned "correct horse battery stapler")
     let phc ← Password.hash "correct horse battery staple"
     check "PHC prefix" (phc.startsWith "$argon2id$v=19$m=65536,t=3,p=4$")
     check "parses back to the recommended parameters"

@@ -7,8 +7,8 @@
  * library that promises constant time, because Lean promises nothing about the
  * timing of compiled code (DESIGN.md §6.2).
  *
- * The library is the static libcrypto the Lean toolchain ships (3.6 at the
- * time of writing), while the headers come from whatever libssl-dev the build
+ * The library is the static libcrypto the Lean toolchain ships (whatever
+ * OpenSSL release that toolchain bundles), while the headers come from whatever libssl-dev the build
  * machine has, which may be as old as 3.0.  So this file uses only interfaces
  * that 3.0 already has.  Argon2id arrived in 3.2; it is fetched by name at run
  * time, which needs no newer header, and a library without it is reported as
