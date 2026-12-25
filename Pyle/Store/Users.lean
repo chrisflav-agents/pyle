@@ -126,8 +126,8 @@ def maxDisplayNameLength : Nat := 128
 `maxEmailLength` characters, printable ASCII only (`!` to `~`, so no spaces
 either), exactly one `@` with a non-empty local part before it and a domain
 containing a dot after it, not starting or ending with one. -/
-def normalizeEmail (given : String) : Except String String :=
-  let e := given.trimAscii.toString
+def normalizeEmail (input : String) : Except String String :=
+  let e := input.trimAscii.toString
   let fail (why : String) : Except String String :=
     .error s!"'{e}' is not an acceptable email address: {why}"
   if e.isEmpty then .error "an email address cannot be empty"
@@ -145,8 +145,8 @@ def normalizeEmail (given : String) : Except String String :=
 
 /-- A display name as it is stored, or why it is not one: trimmed, 1 to
 `maxDisplayNameLength` characters, none of them `hiddenInDisplayName`. -/
-def normalizeDisplayName (given : String) : Except String String :=
-  let n := given.trimAscii.toString
+def normalizeDisplayName (input : String) : Except String String :=
+  let n := input.trimAscii.toString
   if n.isEmpty then .error "a display name cannot be empty"
   else if n.length > maxDisplayNameLength then
     .error s!"a display name is at most {maxDisplayNameLength} characters"

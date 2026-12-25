@@ -137,8 +137,8 @@ def takeSwitch (flag : String) (args : List String) : Bool × List String :=
   (args.contains flag, args.filter (· != flag))
 
 /-- The configuration file to read. -/
-def configPath (given : List String) : IO System.FilePath := do
-  if let some p := given.getLast? then return p
+def configPath (args : List String) : IO System.FilePath := do
+  if let some p := args.getLast? then return p
   if let some p ← IO.getEnv "PYLE_CONFIG" then return p
   return "pyle.json"
 

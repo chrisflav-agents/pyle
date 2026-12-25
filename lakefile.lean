@@ -13,19 +13,17 @@ package pyle where
 -- stated over what these build, and a dependency that moved underneath them
 -- would make the statements about something else.
 
--- The biscuit format and datalog, and the P-256 and Ed25519 verifiers.  On the
--- branch of chrisflav/lean-biscuit#2 (signing through an external signer) until it
--- merges.
+-- The biscuit format and datalog, and the P-256 and Ed25519 verifiers.
 require «lean-biscuit» from git
-  "https://github.com/chrisflav/lean-biscuit" @ "a94832b43b212baf0566e418df22b2149ce55365"
+  "https://github.com/chrisflav/lean-biscuit" @ "a443ec0ef02f5ae2501e65b2f4319367201daaeb"
 
 -- SHA-1, SHA-2 and HMAC.
 require «lean-crypto-hash» from git
-  "https://github.com/kim-em/lean-crypto-hash" @ "4fa361c69f257a05c3203b065bbc65ef1cd63b03"
+  "https://github.com/kim-em/lean-crypto-hash" @ "312f63cf3397b22b82a9e3238fb7d0a56c4b162a"
 
 -- SQLite, with the amalgamation built in.
 require leansqlite from git
-  "https://github.com/leanprover/leansqlite" @ "0be4df908d1a8e75b58961041e2b4973692623df"
+  "https://github.com/leanprover/leansqlite" @ "fe21fb8a3baa933605fbf827719237b7ab8191dc"
 
 /-- Compile a C shim under `ffi/` into a static library of the same name. -/
 private def ffiStaticLib (pkg : Package) (name : String) : FetchM (Job System.FilePath) := do
