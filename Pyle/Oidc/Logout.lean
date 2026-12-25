@@ -90,8 +90,8 @@ def checkLogout (ctx : Ctx) (ps : List (String × String)) : IO (Except String L
     | some t => match ← verifyIdTokenHint ctx t with
       | some claims => pure (some (audienceOf claims))
       | none => return .error "The sign-out request carries an ID token pyle did not issue."
-  let given := lookupOnce ps "client_id"
-  let client ← match hinted, given with
+  let named := lookupOnce ps "client_id"
+  let client ← match hinted, named with
     | some (some a), some g =>
       if a != g then return .error "The sign-out request names two different clients."
       else pure (some a)

@@ -226,7 +226,7 @@ authentication. -/
 theorem ofFactors_single {f : Factor} (h : ¬ f.PhishingResistant) :
     Authentication.ofFactors [f] = none := by
   simp only [Authentication.ofFactors]
-  rw [dif_neg]
+  rw [dite_eq_right]
   rintro ⟨⟨hs, -⟩, -⟩
   rcases hs with ⟨g, hg, hp⟩ | ⟨g, hg, g', hg', hne⟩
   · simp only [List.mem_singleton] at hg
@@ -260,7 +260,7 @@ same security key twice, are one factor. -/
 theorem ofFactors_same_kind {f g : Factor} (hk : f.kind = g.kind) :
     Authentication.ofFactors [f, g] = none := by
   simp only [Authentication.ofFactors]
-  rw [dif_neg]
+  rw [dite_eq_right]
   rintro ⟨⟨-, hn⟩, -⟩
   simp [hk] at hn
 
@@ -275,7 +275,7 @@ are. -/
 theorem ofFactors_two_users {f g : Factor} (h : f.user ≠ g.user) :
     Authentication.ofFactors [f, g] = none := by
   simp only [Authentication.ofFactors]
-  rw [dif_neg]
+  rw [dite_eq_right]
   intro ⟨_, hu⟩
   exact h (hu g (by simp)).symm
 
@@ -320,7 +320,7 @@ theorem level_mfa (a : Authentication) (h : a.level = .mfa) : TwoKinds a.factors
     simp only [Authentication.level, level]
     split
     · nofun
-    · rw [if_pos ⟨f, hf, hp⟩]; nofun
+    · rw [ite_eq_left ⟨f, hf, hp⟩]; nofun
   · exact ht
 
 /-! ## The level read back from the `amr` -/
@@ -432,12 +432,12 @@ theorem level_eq_ofAmr {fs : List Factor} (hsat : Satisfies fs)
   unfold Acr.ofAmr level
   simp only [List.contains_iff_mem, Bool.and_eq_true]
   by_cases h1 : ∃ f ∈ fs, f.HardwareBound
-  · rw [if_pos (e1.mpr h1), if_pos h1]
-  · rw [if_neg (fun h => h1 (e1.mp h)), if_neg h1]
+  · rw [ite_eq_left (e1.mpr h1), ite_eq_left h1]
+  · rw [ite_eq_right (fun h => h1 (e1.mp h)), ite_eq_right h1]
     by_cases h2 : ∃ f ∈ fs, f.PhishingResistant
-    · rw [if_pos ((e2 h1).mpr h2), if_pos h2]
-    · rw [if_neg (fun h => h2 ((e2 h1).mp h)), if_neg h2,
-        if_pos (hm.mpr (hsat.resolve_left h2))]
+    · rw [ite_eq_left ((e2 h1).mpr h2), ite_eq_left h2]
+    · rw [ite_eq_right (fun h => h2 ((e2 h1).mp h)), ite_eq_right h2,
+        ite_eq_left (hm.mpr (hsat.resolve_left h2))]
 
 /-- **The level a session records is the level its authentication reached**:
 a session keeps the `amr` (`establish`, `stepUp`), and `Session.ofRow` reads

@@ -267,10 +267,10 @@ theorem verifyAny_acceptStep {α : Type} [DecidableEq α] {apps : List (α × By
   unfold acceptStep at hm
   obtain ⟨⟨id, s, l⟩, -, he⟩ := List.mem_map.mp hm
   by_cases hid : id = a
-  · simp only [hid, if_true, Prod.mk.injEq] at he
+  · simp only [hid, ite_true, Prod.mk.injEq] at he
     obtain ⟨-, -, rfl⟩ := he
     exact Factor.Totp.verify_increasing hv
-  · simp only [hid, if_false, Prod.mk.injEq] at he
+  · simp only [hid, ite_false, Prod.mk.injEq] at he
     exact he.1.elim
 
 /-- Recording a step for one app leaves what every other app accepts as it
